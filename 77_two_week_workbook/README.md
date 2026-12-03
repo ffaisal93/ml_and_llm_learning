@@ -14,7 +14,7 @@ evening is the rest of [topic 73](../73_night_before_review/README.md).
 
 [Evaluation-role interviews: one-page preparation guide](40_eval_role_interviews.md).
 A single focused read covering the four practical scenarios—judge replacement, infrastructure failures,
-suite speed and dataset quality—plus 36 short follow-up answers. Includes named methods with plain-language explanations, useful equations, implementation cues and toy examples
+suite speed and dataset quality—plus 36 short follow-up answers and six sandbox questions on isolation, failures and recovery. Includes named methods with plain-language explanations, useful equations, implementation cues and toy examples
 plus a final revision checklist.
 
 ## The pages
@@ -36,7 +36,7 @@ plus a final revision checklist.
 | [Retrieval-augmented generation](09_rag.md) | Chunking, hybrid search, reranking, the RAGAS quartet, and what breaks at a million documents. |
 | [Agents](10_agents.md) | The ReAct loop, tool design, loop control, memory, multi-agent failure, and MCP. |
 | [Evaluating LLM and agent systems](11_agent_evaluation.md) | The four evaluation levels, trajectory scoring, LLM-as-judge and its biases, statistical deploy gates. |
-| [Evaluation-role interviews: one-page guide](40_eval_role_interviews.md) | A fast preparation guide: four worked answers and 36 concise follow-ups, all on one page. |
+| [Evaluation-role interviews: one-page guide](40_eval_role_interviews.md) | A fast preparation guide: four worked answers, 36 concise follow-ups, and sandbox failure/recovery practice, all on one page. |
 | [ML system design](12_system_design.md) | The framework, capacity estimates, the tail math, monitoring and drift, canary and rollback. |
 | [LLM security and safety](13_security.md) | The OWASP list, direct and indirect injection, the lethal trifecta, access control at retrieval time. |
 | [The ML coding round](14_ml_coding.md) | Six primitives to write cold — softmax, cross-entropy, attention, k-means, k-NN, the training loop. |

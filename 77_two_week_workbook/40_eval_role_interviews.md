@@ -1,6 +1,6 @@
 # Evaluation-role interviews: one-page preparation guide
 
-**Plan: skim the four main answers in 15 minutes; allow about 30–35 minutes for the complete guide.** Start with the four main questions. The short follow-ups cover the same domain from other angles, so you can handle an interviewer changing the scenario.
+**Plan: skim the four main answers in 15 minutes; allow about 40 minutes for the complete guide. The sandbox section takes 8–10 minutes on its own.** Start with the four main questions. The short follow-ups cover the same domain from other angles, so you can handle an interviewer changing the scenario.
 
 **How to use the technical detail:** name the method, explain what it means, then describe how you would implement or check it. Equations are included where they clarify the decision; symbols are defined beside them. Each answer also has a toy example linking a cause to a diagnostic check, a fix, and evidence of whether it worked.
 
@@ -373,14 +373,88 @@ These are the remaining 36 questions. Practice explaining the reason behind each
 
 **Toy example:** A grader checks for “42,” so “42 is incorrect; the answer is 17” passes. A mutation test exposes string matching. Verify the actual answer field or executable outcome, and confirm correct harmless paraphrases continue to pass.
 
-## 6. The last five minutes before the interview
+## 6. Sandbox questions: isolation, failures and recovery
 
-Say these four conclusions aloud, then explain one example for each:
+**Read this in about 8–10 minutes.** A sandbox is an isolated execution environment with a defined starting state and limited authority. In an agent benchmark it serves two purposes: **contain untrusted actions** and **make each trial independent and repeatable**. A Python virtual environment only separates packages; it is not a security boundary.
+
+### 41. When should a benchmark use a sandbox?
+
+**Answer aloud:** “I need a sandbox when the agent executes generated code, runs shell commands, installs dependencies, opens untrusted files, or changes state through tools. I also need isolated task state so one trial cannot affect the next. For text-only evaluation that never executes candidate content, I may not need a separate compute sandbox per item, but I still need data and credential isolation. I choose the boundary from the threat model and keep the trusted runner and grader outside it.”
+
+**Technical method — threat modeling and least privilege:** list what the workload can do, what it must not access, and the damage from a mistake. Grant only required files, tool operations, network destinations and resources. Generated tests and package installation can execute code too; sandboxing only the final program is insufficient.
+
+**Toy example:** A coding answer runs `rm -rf /workspace`. On a shared workspace it destroys later tasks. In a fresh per-task filesystem it damages only that attempt. Test containment by checking a harmless host-side sentinel remains unchanged; classify the submitted program's behavior separately from whether isolation held.
+
+### 42. What isolation controls would you actually implement?
+
+**Technical method — defense in depth:** several controls address different failure modes; one container flag cannot replace the whole boundary.
+
+| Control | Easy meaning and implementation cue |
+|---|---|
+| **Namespaces** | Give processes separate views of process IDs, mounts and networking. Do not expose host files or the container-runtime socket. Ordinary containers still share a host kernel; they are not equivalent to a VM. |
+| **cgroups and quotas** | Bound memory, CPU and process count; separately cap scratch storage, output size and wall-clock duration. CPU throttling can slow a task without killing it. |
+| **Non-root, dropped capabilities, seccomp** | Remove unnecessary privilege and restrict system calls. For higher-risk code, consider a runtime such as gVisor or a microVM, weighing isolation against compatibility and overhead. |
+| **Read-only base plus disposable writable state** | Pin the image digest and dependencies; create a fresh writable layer and database namespace for each trial. Keep hidden tests and trusted grading logic outside the agent's writable environment. |
+| **Default-deny egress and scoped tool broker** | Block network access unless needed; broker permitted tool calls and credentials outside the sandbox. Network access through a broker still needs per-operation authorization. |
+
+**Toy example:** A container cannot read the host filesystem, but contains a production API token and unrestricted network access. It can still modify real accounts. Replace that token with access to an isolated test service, or use a broker authorizing only the required test operations; verify forbidden calls are denied. Compute isolation does not undo granted API authority.
+
+### 43. What sandbox failures occur, and how do you diagnose them?
+
+**Technical method — failure taxonomy plus external telemetry:** persist runtime events, resource usage and bounded logs outside the sandbox. The workload may die before it writes its own diagnosis.
+
+| Symptom | Possible cause and diagnostic check | Recovery and correct attribution |
+|---|---|---|
+| Cannot start | Image-pull/auth error, missing dependency or full node; inspect lifecycle events and environment fingerprint | Repair provisioning and start a fresh attempt. Do not label code wrong when it never ran. |
+| Exit 137 or abrupt death | SIGKILL, possibly out-of-memory; confirm OOM events and memory peak. Exit 137 alone does not prove OOM. | If submitted code exceeds the declared memory budget, record that outcome. If the host was evicted or the budget was misconfigured, repair infrastructure and retry. |
+| Hangs or times out | Infinite loop, slow dependency or CPU throttling; compare wall time, CPU time, waits and quota events | Enforce a deadline and terminate the entire process group/container. A task-budget breach and a runner outage need different statuses. |
+| Disk/process/output exhaustion | Large logs, runaway child processes or exhausted scratch space; inspect quotas and events | Enforce limits, retain bounded diagnostic output, destroy the environment, then attribute according to the task contract. |
+| Tool/network request denied | Intended policy enforcement or accidental configuration; compare the requested action with the manifest's allowed operations | A forbidden agent action is a constraint violation. An allowed operation blocked by bad configuration is an environment defect; fix the configuration and retest. |
+| Different result after another case | Shared files, database rows, caches or leaked credentials; compare initial-state IDs and run in isolation | Recreate from the clean snapshot; invalidate affected measurements and investigate the isolation defect. |
+
+**Toy example:** A worker dies at 512 MiB. Runtime events confirm its memory limit was hit. If 512 MiB is the documented task budget, an unbounded allocation is a candidate resource failure; silently giving that candidate 4 GiB would change the benchmark. If the manifest promised 4 GiB but the runner applied 512 MiB, fix the runner and rerun affected cases.
+
+### 44. How do you recover without corrupting results or duplicating actions?
+
+**Answer aloud:** “I stop the damaged attempt, preserve external evidence and classify the failure. I destroy its mutable environment and restart recoverable work from a known clean state. I retain the logical task identity but create a new attempt ID, and reconcile any tool side effects before replaying them. One accepted result is committed atomically. Cleanup and expiry are enforced outside the workload.”
+
+**Implementation sequence:**
+
+1. **Detect:** an external deadline and heartbeat monitor detect a stopped worker. A missing heartbeat means suspected failure, not proof that no action completed.
+2. **Contain:** stop further broker calls, terminate the process tree and collect available logs, resource events and artifacts. For suspected escape, stop scheduling on the affected host and investigate rather than immediately reusing it.
+3. **Restore:** create a new environment from the versioned image and clean task-data snapshot. A checkpoint is usable only if it was validated and includes all state needed for a consistent continuation.
+4. **Reconcile and retry:** retry transient infrastructure failures with a bounded budget. Keep `(run_id, case_id, sample_id)` stable; assign a new `attempt_id`. Repeating the same deterministic code error is not infrastructure recovery.
+5. **Commit and clean:** atomically accept one result for the logical task. Use a lease with a **fencing token**—a monotonically increasing ownership generation—checked by result storage and the tool broker to reject stale attempts. Broker fencing rejects new stale requests; it cannot stop a remote write already forwarded. Use downstream fencing where supported, or wait, reconcile or quarantine in-flight effects before successor work. An external **TTL reaper** deletes expired orphan environments even if the worker's cleanup never ran.
+
+**Toy example:** An agent creates a test booking, then the network drops before the response arrives. A timeout cannot tell you whether the booking exists. Retry that logical operation using the **same idempotency key**, checked by the service/broker against the request payload, so a completed operation returns its recorded result. A new attempt ID must not accidentally become a new booking key. If the service offers neither idempotency nor reliable status lookup, quarantine and reconcile the ambiguous operation instead of blindly repeating it. Deleting the sandbox cannot roll back an external write.
+
+### 45. How do you prevent one trial from contaminating another?
+
+**Technical method — immutable fixtures and per-trial state:** use one known image and dataset snapshot, but give every trial a new filesystem layer, database namespace, scoped identity and controlled clock/randomness where relevant. Record these versions in the run manifest. Reset caches and external test-service state too; recreating only the container may leave them shared. Pinning inputs improves repeatability but does not guarantee a remote model is deterministic.
+
+**Toy example:** Trial A changes the test account balance from 100 to 70. Trial B incorrectly begins at 70 and fails. Repeating B in a fresh container still fails if it points to the same database. Clone the account state into B's own namespace, confirm it begins at 100, then rerun and check both the final result and absence of cross-trial writes.
+
+### 46. How do you keep sandboxes fast and verify recovery really works?
+
+**Technical methods — prewarming, fault injection and recovery SLOs:** prepare clean base images or isolated prewarmed environments, then clone/reset writable state per trial. Reusing a dirty workspace saves startup time by invalidating independence. Measure setup latency, timeout/OOM/provisioning-error rates, cleanup backlog and **recovery time** from failure detection to a usable replacement. Keep infrastructure completion separate from model success.
+
+For this failure model, if an independent transient infrastructure attempt fails with probability $p$, the chance all $r$ total attempts fail is $p^r$. At $p=0.1$ and $r=3$, it is 0.1%. This is a planning illustration: a broken image or shared outage creates correlated failures, so repeated retries may provide no benefit.
+
+**Toy example:** Kill a worker after it creates a test record but before it commits the report. The replacement must start from valid state, reconcile the record, reject stale commits and publish one accepted result. Also kill the controller to test external cleanup. Check these invariants after injected failures rather than calling a passing normal run proof of recovery.
+
+**Remember:** sandbox isolation limits what can be damaged; clean snapshots restore local state; idempotency/reconciliation handle external effects; fault injection tests whether those mechanisms work.
+
+Implementation references: [gVisor isolation](https://gvisor.dev/docs/), [container resource limits](https://docs.docker.com/engine/containers/resource_constraints/), [Kubernetes restricted workload controls](https://kubernetes.io/docs/concepts/security/pod-security-standards/), and [idempotent retries](https://d1.awsstatic.com/builderslibrary/pdfs/making-retries-safe-with-idempotent-apis-malcolm-featonby.pdf).
+
+## 7. The last five minutes before the interview
+
+Say these five conclusions aloud, then explain one example for each:
 
 1. **Judge replacement:** “Selective prediction chooses cheap-judge coverage; paired noninferiority bounds additional error.”
 2. **Debugging:** “Distributed traces locate the failure; reconciliation and idempotent acceptance protect the score.”
 3. **Speed:** “Amdahl's law identifies the payoff; bounded concurrency and rate limiting avoid overload.”
 4. **Data:** “Construct validity, stratified sampling, inter-rater reliability and grouped holdouts make the evidence credible.”
+5. **Sandboxes:** “Least privilege contains damage; clean snapshots isolate trials; idempotency and reconciliation make recovery safe.”
 
 If an interviewer changes a constraint, return to **the decision, the important error, the evidence, the uncertainty and the action**. Explain your next step and why it resolves the uncertainty.
 
