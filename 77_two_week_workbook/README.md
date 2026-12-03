@@ -13,9 +13,9 @@ evening is the rest of [topic 73](../73_night_before_review/README.md).
 ## Evaluation-role interview practice
 
 [Evaluation-role interviews: one-page preparation guide](40_eval_role_interviews.md).
-A single 20–25 minute read covering the four practical scenarios—judge replacement, infrastructure failures,
-suite speed and dataset quality—plus 36 short follow-up answers. Includes simple examples, useful equations
-and a final revision checklist.
+A single focused read covering the four practical scenarios—judge replacement, infrastructure failures,
+suite speed and dataset quality—plus 36 short follow-up answers. Includes named methods with plain-language explanations, useful equations, implementation cues and toy examples
+plus a final revision checklist.
 
 ## The pages
 
