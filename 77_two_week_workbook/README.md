@@ -12,11 +12,10 @@ evening is the rest of [topic 73](../73_night_before_review/README.md).
 
 ## Evaluation-role interview practice
 
-New: [Evaluation-engineering interviews: 40 answered questions](40_eval_role_interviews.md).
-Start with strong-versus-cheap judges, a benchmark infrastructure failure, speeding up a six-hour suite,
-and assessing dataset quality. Then practice related questions about calibration, statistical confidence,
-release gates, RAG, agent reliability, safety, production monitoring and testing graders. The answers include
-plain-language reasoning, worked numbers, code where useful, and architecture diagrams.
+[Evaluation-role interviews: one-page preparation guide](40_eval_role_interviews.md).
+A single 20–25 minute read covering the four practical scenarios—judge replacement, infrastructure failures,
+suite speed and dataset quality—plus 36 short follow-up answers. Includes simple examples, useful equations
+and a final revision checklist.
 
 ## The pages
 
@@ -37,7 +36,7 @@ plain-language reasoning, worked numbers, code where useful, and architecture di
 | [Retrieval-augmented generation](09_rag.md) | Chunking, hybrid search, reranking, the RAGAS quartet, and what breaks at a million documents. |
 | [Agents](10_agents.md) | The ReAct loop, tool design, loop control, memory, multi-agent failure, and MCP. |
 | [Evaluating LLM and agent systems](11_agent_evaluation.md) | The four evaluation levels, trajectory scoring, LLM-as-judge and its biases, statistical deploy gates. |
-| [Evaluation-engineering interviews: 40 questions](40_eval_role_interviews.md) | Four practical interview scenarios plus 36 related questions on judges, infrastructure, datasets, statistics and release decisions. |
+| [Evaluation-role interviews: one-page guide](40_eval_role_interviews.md) | A fast preparation guide: four worked answers and 36 concise follow-ups, all on one page. |
 | [ML system design](12_system_design.md) | The framework, capacity estimates, the tail math, monitoring and drift, canary and rollback. |
 | [LLM security and safety](13_security.md) | The OWASP list, direct and indirect injection, the lethal trifecta, access control at retrieval time. |
 | [The ML coding round](14_ml_coding.md) | Six primitives to write cold — softmax, cross-entropy, attention, k-means, k-NN, the training loop. |
