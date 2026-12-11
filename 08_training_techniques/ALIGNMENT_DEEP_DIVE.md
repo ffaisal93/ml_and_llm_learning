@@ -1,897 +1,1370 @@
-# Post-Training & Alignment: A Frontier-Lab Interview Deep Dive
+# Post-Training & Alignment: An Interview Guide You Can Explain and Implement
 
-> **Why this exists.** Post-training (SFT → RLHF / DPO / GRPO / etc.) is the area where applied scientists at frontier labs spend most of their careers, and the area where interview questions probe deepest. This document derives every major method from first principles, explains why each one exists, and walks through the failure modes (reward hacking, length bias, KL collapse, mode collapse) that interviewers love to ask about.
+This page is organized around the questions you must be able to answer, not just method names: **What is a rollout? Where does reward come from? How does it change the model? How do you know the change is real?** It includes spoken answers, worked numbers, independent runnable examples and failure-to-fix stories. All toy numbers are illustrative.
 
----
+## How to prepare from this one page
 
-## 1. The post-training stack, end to end
-
-After pretraining, a model is a competent next-token predictor but not a useful assistant. Post-training turns it into one. The standard pipeline:
-
-```
-Pretrained base model
-   ↓  Supervised Fine-Tuning (SFT) on (prompt, response) pairs
-SFT model (knows the assistant format, can follow instructions roughly)
-   ↓  Preference Optimization (RLHF / DPO / IPO / KTO / GRPO / ORPO)
-Aligned model (preferred responses, refuses bad ones, stays consistent in style)
-   ↓  Optional: rejection sampling, online RL, constitutional AI, etc.
-Production model
-```
-
-Every method below is some answer to: **how do we shape the model's distribution over outputs to match human preferences without destroying the capabilities it learned in pretraining?**
-
-> **Saying it out loud.** So the way I think about post-training is: pretraining gives you something that knows a lot but doesn't know it's supposed to be helping you. SFT teaches it the shape of a conversation, and preference optimisation teaches it which of many acceptable answers people actually like. Every method in this space — RLHF, DPO, GRPO — is answering the same question, which is how to move the model toward what humans want without knocking out the capabilities pretraining paid for. That tension has a name people use in interviews: the alignment tax.
-
----
-
-## 2. Stage 1: SFT (supervised fine-tuning)
-
-**What it is.** Standard cross-entropy training on (prompt, response) pairs. The response is teacher-forced; loss is summed over response tokens only (not prompt tokens).
-
-**What it accomplishes.**
-
-- Teaches the model the **format** of being an assistant (turn-taking, style, persona).
-- Teaches **basic instruction following** — "answer the question" vs. continuing the prompt.
-- Teaches **task-specific behaviors** that may be rare in pretraining (specific code style, refusal patterns, etc.).
-
-**What it doesn't accomplish.**
-
-- Doesn't teach the model what to do when there's no SFT example (out-of-distribution prompts).
-- Doesn't capture pairwise preferences ("response A is better than B"). SFT only sees one good response per prompt.
-- Doesn't optimize for a reward signal — just imitates demonstrations.
-
-**Why SFT alone is not enough.** A skilled human writes one of many possible good responses. SFT teaches the model that this *specific* response is correct, not the *space* of acceptable responses. The model learns a narrow imitation rather than the underlying concept of "good." Preference optimization fixes this by teaching from comparisons.
-
-**Common SFT subtleties (interview-relevant):**
-
-- Loss masking on the prompt (don't compute loss on tokens the user typed).
-- Packing multiple short examples into one sequence to reduce padding waste.
-- Curriculum: easier instructions first, harder ones later, often improves results.
-- Data quality dominates quantity. 10K high-quality examples beats 1M scraped ones (LIMA, Zhou et al. 2023).
-
-> **Saying it out loud.** SFT is just next-token prediction again, only on curated (prompt, answer) pairs, and you mask the loss so the model isn't graded on text the user typed. What it buys you is format and instruction-following — the model learns it's an assistant, not an autocomplete. What it can't buy you is a sense of *better versus worse*, because it only ever sees one good answer and never a comparison. And the headline number here is LIMA: about 1,000 to 10,000 carefully written examples beat a million scraped ones, so quality dominates quantity.
-
----
-
-## 3. Stage 2: The Bradley-Terry preference model
-
-> **In plain language.** This section is about turning "a human clicked A over B" into a number. Bradley-Terry says each response has a hidden score, and how often people pick one over the other tells you the *gap* between those scores. Everything downstream — reward models, DPO, RLHF — is built on that one assumption.
-
-Almost all preference-based methods start here. Given two responses $y_w$ (winner) and $y_l$ (loser) for prompt $x$, suppose there's a latent **reward function** $r(x, y)$ such that humans choose probabilistically:
-
-$$
-P(y_w \succ y_l \mid x) = \sigma\!\big(r(x, y_w) - r(x, y_l)\big)
-$$
-
-The probability of preferring $y_w$ is the sigmoid of the reward gap. This is the **Bradley-Terry model**, used in chess Elo ratings since the 1950s.
-
-To learn $r$, fit by maximum likelihood on a preference dataset:
-
-$$
-\mathcal{L}_{\text{RM}} = -\sum_{(x, y_w, y_l)} \log \sigma\!\big(r_\phi(x, y_w) - r_\phi(x, y_l)\big)
-$$
-
-This is a binary cross-entropy loss applied to preference pairs. The reward model $r_\phi$ is typically a transformer initialized from the SFT model, with a final scalar head replacing the LM head. Trained from preference data (typically tens of thousands of pairs).
-
-**Properties of the Bradley-Terry rewards:**
-
-- They're identified up to an additive constant: $r$ and $r + c$ give identical preference probabilities. So the reward scale is meaningless without anchoring.
-- They assume **transitivity**: if humans prefer A > B and B > C, they should prefer A > C. Real human preferences violate this sometimes.
-- They assume **independence of irrelevant alternatives**: the relative preference between A and B doesn't depend on whether C is in the set. Real preferences again violate this.
-
-These violations matter for interpretation but are usually ignored in practice. Most modern preference methods use Bradley-Terry implicitly or explicitly.
-
-> **Saying it out loud.** Bradley-Terry is the bridge from clicks to numbers. It assumes every response has a hidden quality score, and the chance a human picks one over the other is a sigmoid of the difference in those scores — the same math chess Elo has used since the 1950s. So training a reward model is just logistic regression on pairs: push the winner's score up, the loser's down. The catch worth naming is that the scores are only defined up to an additive constant, so the absolute reward number is meaningless — only gaps mean anything, which is exactly why you can't compare reward values across two different reward models.
-
----
-
-## 4. RLHF: full pipeline math
-
-> **In plain language.** RLHF is "chase the reward, but don't wander off." You let the model generate, score the generations with the reward model, push probability toward the high-scoring ones, and simultaneously penalise how far the model has moved from where it started. The math below is just those two ideas written down: a reward term and a leash term.
-
-RLHF (Christiano et al. 2017, Ouyang et al. 2022) trains the policy to maximize expected reward subject to a KL constraint:
-
-$$
-\max_{\pi_\theta}\ \mathbb{E}_{x \sim \mathcal{D},\, y \sim \pi_\theta(\cdot \mid x)}
-\left[ r_\phi(x, y) - \beta \log \frac{\pi_\theta(y \mid x)}{\pi_{\text{ref}}(y \mid x)} \right]
-$$
-
-Three components:
-
-- $r_\phi(x, y)$: reward from the trained reward model.
-- $\pi_{\text{ref}}(y \mid x)$: reference policy, typically the SFT model — the "base" you don't want to drift far from.
-- $\beta$: KL penalty coefficient (typically 0.01 to 0.1). Small $\beta$ = aggressive optimization; large $\beta$ = stay close to $\pi_{\text{ref}}$.
-
-The objective rewards high-reward outputs but penalizes drifting from $\pi_{\text{ref}}$. Without the KL term, the policy would mode-collapse onto whatever maximizes the reward, often overfitting to reward model quirks (reward hacking).
-
-> **Saying it out loud.** RLHF has three moving parts: a reward model that scores responses, a policy that tries to score well, and a KL penalty that stops the policy running off. Written out it's "maximise expected reward minus beta times how far you've drifted from the SFT model." Beta is the knob everyone tunes — typically somewhere between 0.01 and 0.1. Turn it down and you get more reward but the model starts gaming the scorer; turn it up and the model barely changes.
-
-### Why the KL penalty is essential
-
-The reward model is not the true reward. It's an approximation trained on a finite preference dataset. Optimizing too hard against it produces **specification gaming** / **reward hacking**: the policy finds outputs that exploit reward model errors rather than actually being good.
-
-The KL penalty creates a budget for how far the policy can move from $\pi_{\text{ref}}$. As long as the policy stays close to $\pi_{\text{ref}}$ (which represents reasonable language and capabilities), reward hacking is bounded. Reduce $\beta$ and you increase reward at the cost of language quality and out-of-distribution behavior.
-
-> **Saying it out loud.** The reward model isn't the truth, it's a guess at the truth fitted on a finite pile of comparisons. So if you optimise against it hard enough, you stop finding good answers and start finding its blind spots. The KL penalty is a leash: it says you can only move so far from the model you started with, and inside that radius the reward model is still roughly trustworthy. The failure mode when the leash is too loose has a name — reward hacking, or Goodhart's law: the reward number keeps climbing while human ratings quietly go down.
-
-### The optimization: PPO
-
-> **In plain language.** You can't backprop through "the model rolled a die and picked this token," so you use policy gradients instead: increase the log-probability of tokens that led to good outcomes. PPO adds a safety belt on top — if a single update would change a token's probability by more than about 20%, the gradient gets clipped off. That is all the scary-looking min-and-clip formula does.
-
-The objective is non-trivial to optimize because $y$ is sampled from the policy (you can't differentiate through sampling). The standard solution is policy gradient via PPO (Schulman et al. 2017):
-
-$$
-\mathcal{L}_{\text{PPO}} = \mathbb{E}\Big[ \min\!\big(\rho_t \, \hat A_t,\ \mathrm{clip}(\rho_t,\ 1 - \epsilon,\ 1 + \epsilon)\, \hat A_t\big) \Big]
-$$
-
-where $\rho_t = \pi_\theta(a_t \mid s_t) / \pi_{\theta_{\text{old}}}(a_t \mid s_t)$ is the importance ratio and $\hat A_t$ is the advantage estimate. The clip prevents updates that move the policy too far in one optimization step (a soft trust region).
-
-For RLHF:
-
-- $s_t$ = prompt + tokens generated so far.
-- $a_t$ = next token.
-- $\hat A_t$ = reward + KL-penalty + GAE bootstrap.
-- The PPO clip is the **inner-loop** trust region; the KL term in the objective is the **outer-loop** constraint.
-
-> **Saying it out loud.** The problem is that the response is sampled, so you can't just differentiate through it — you need a policy gradient. PPO's version says: compute the ratio of the new policy's probability to the old one, multiply by how good the outcome was, and clip that ratio to roughly 0.8 to 1.2 so no single update can lurch too far. There are two safety mechanisms and people mix them up: the clip is the per-update trust region, the KL term is the overall leash back to the SFT model. In LLM RLHF the state is the prompt plus everything generated so far, and the action is the next token.
-
-### Why RLHF is hard to make work
-
-- **PPO instability.** Loss spikes, value function divergence, KL blowup.
-- **Reward model overfitting.** As the policy drifts, it goes off-distribution from the reward model's training data, where the reward model is unreliable.
-- **Memory cost.** Need policy, reference policy, reward model, value function — 4 models in memory.
-- **Sample efficiency.** Each PPO update needs fresh rollouts, which are expensive.
-
-These problems motivated DPO and the alphabet soup of methods that followed.
-
-> **Saying it out loud.** Honestly, the reason RLHF has a reputation for being painful is mostly engineering, not theory. You're holding four models in memory at once — policy, frozen reference, reward model, and value network — and you have to generate fresh samples for every update, so it's slow and expensive. On top of that PPO is genuinely temperamental: the value function diverges, KL spikes, loss blows up. That combination of four-models-in-memory plus instability is exactly what DPO was invented to avoid.
-
----
-
-## 5. DPO: the elegant collapse
-
-> **In plain language.** DPO's claim is that you never needed the reward model or the RL loop at all. If you solve the RLHF objective on paper, the optimal policy has a closed form, and you can rearrange it so the reward is just the log-ratio of your model to the frozen starting model. Plug that back into the preference formula and you're left with an ordinary supervised loss on (prompt, better answer, worse answer) triples.
-
-Direct Preference Optimization (Rafailov et al. 2023) is the most-asked alignment paper of the past two years. The trick is to derive a closed-form optimal policy from the RLHF objective and use it as a loss directly, removing the need for a reward model and PPO.
-
-### The derivation (whiteboard-ready)
-
-> **In plain language.** Three moves: solve the KL-constrained reward objective in closed form, take logs and solve for the reward, then substitute into Bradley-Terry. The magic step is that the ugly normalising constant $Z(x)$ appears in both responses to the same prompt, so it subtracts away. Practise this on a whiteboard — interviewers ask for exactly these three moves.
-
-Start with the RLHF objective for a single prompt-response pair:
-
-$$
-\max_\pi\ \mathbb{E}_y[r(x, y)] - \beta\, \mathrm{KL}\!\big(\pi \,\|\, \pi_{\text{ref}}\big)
-$$
-
-The closed-form solution to this constrained optimization is:
-
-$$
-\pi^*(y \mid x) = \frac{1}{Z(x)}\, \pi_{\text{ref}}(y \mid x)\, \exp\!\left(\frac{r(x, y)}{\beta}\right)
-$$
-
-where $Z(x) = \sum_y \pi_{\text{ref}}(y \mid x)\, \exp(r(x, y) / \beta)$ is the partition function. Take log of both sides:
-
-$$
-\log \pi^*(y \mid x) = \log \pi_{\text{ref}}(y \mid x) + \frac{r(x, y)}{\beta} - \log Z(x)
-$$
-
-$$
-\Longrightarrow\quad r(x, y) = \beta \big[\log \pi^*(y \mid x) - \log \pi_{\text{ref}}(y \mid x)\big] + \beta \log Z(x)
-$$
-
-So the reward is the **log-ratio between the optimal policy and the reference**, plus a prompt-dependent constant. Now substitute this expression for $r$ into the Bradley-Terry preference model:
-
-$$
-P(y_w \succ y_l \mid x) = \sigma\!\Big(\beta \big[\log \pi^*(y_w \mid x) - \log \pi_{\text{ref}}(y_w \mid x)\big] - \beta \big[\log \pi^*(y_l \mid x) - \log \pi_{\text{ref}}(y_l \mid x)\big]\Big)
-$$
-
-The $\log Z(x)$ terms cancel! And we get the DPO loss by treating the trainable policy $\pi_\theta$ as the optimum $\pi^*$:
-
-$$
-\mathcal{L}_{\text{DPO}} = -\mathbb{E}_{(x, y_w, y_l)} \left[ \log \sigma\!\left(\beta \log \frac{\pi_\theta(y_w \mid x)}{\pi_{\text{ref}}(y_w \mid x)} - \beta \log \frac{\pi_\theta(y_l \mid x)}{\pi_{\text{ref}}(y_l \mid x)}\right) \right]
-$$
-
-That is the entire algorithm. **No reward model, no PPO, no rollouts. Just a supervised loss on preference pairs.**
-
-> **Saying it out loud.** Here's the derivation in four beats. One: the KL-constrained reward objective has a closed-form optimum — the reference policy reweighted by the exponentiated reward. Two: take logs and rearrange, and the reward equals beta times the log-ratio of optimal policy to reference, plus a constant per prompt. Three: drop that into Bradley-Terry, and because both responses share a prompt, the partition function $Z(x)$ cancels. Four: what's left is a logistic loss on the log-ratio gap, which is DPO — no reward model, no rollouts, and one model in memory instead of four.
-
-### What DPO is doing intuitively
-
-The model implicitly defines a reward as $\beta \log(\pi_\theta / \pi_{\text{ref}})$. Higher policy probability than reference for $y_w$ and lower for $y_l$ increases the implicit reward gap, which Bradley-Terry says should match the preference probability. DPO trains the model to match preferences while implicitly defining its own reward function.
-
-> **Saying it out loud.** The intuition is that the model *is* its own reward model. Whenever it assigns a response more probability than the frozen reference does, that's positive implicit reward; less probability, negative. So training just widens that gap in favour of the preferred answer. The thing to flag is that this is a relative signal, not an absolute one — a common gotcha is that DPO can push the chosen response's absolute log-probability *down*, as long as it pushes the rejected one down faster.
-
-### Why DPO won (in practice)
-
-- **Simpler.** One model in memory at a time (vs PPO's four).
-- **More stable.** Supervised loss, no policy-gradient variance.
-- **Comparable quality.** Empirically matches PPO-RLHF on many benchmarks at a fraction of the cost.
-- **Tunable via $\beta$.** Smaller $\beta$ = more aggressive preference fitting; larger $\beta$ = closer to SFT.
-
-> **Saying it out loud.** DPO caught on because it's cheap and it doesn't blow up. Two models in memory instead of four, a plain supervised loss instead of policy-gradient variance, and on a lot of chat benchmarks it lands close to PPO-RLHF for a fraction of the wallclock. Beta plays the same role it did in RLHF — small beta fits preferences hard, large beta keeps you near SFT. I'd add the caveat that "DPO matches PPO" is genuinely contested, not settled — see the note below.
-
-### Why DPO might lose
-
-- **Off-policy.** DPO learns from a fixed preference dataset. PPO collects fresh on-policy rollouts and can keep adapting. For settings where the policy drifts substantially from the data distribution (long training, exploratory tasks), PPO has an advantage.
-- **No reward shaping.** The reward function is implicit. You can't inject inductive biases like "prefer safer outputs" via reward design.
-- **Length bias.** DPO is empirically prone to producing longer outputs than necessary because longer responses can have higher implicit reward gaps. Mitigations: length-normalized DPO, SimPO.
-
-> **Contested, not settled.** Whether offline DPO actually matches online RLHF is an open argument, and you should present it that way in an interview. Several 2024 papers (notably Tajwar et al., "Preference Fine-Tuning of LLMs Should Leverage Suboptimal, On-Policy Data", and Xu et al., "Is DPO Superior to PPO for LLM Alignment?") report that a well-tuned PPO beats DPO on harder distributions, while the original DPO paper and many open recipes report parity. The honest summary: on chat-style preference data with one pass, DPO is competitive and far cheaper; on verifiable or exploratory tasks where the policy moves far from the preference data, on-policy methods still win. That is also why iterative/online DPO exists — it is an attempt to buy back the on-policy benefit without paying for PPO.
-
-> **Saying it out loud.** The case against DPO is that it's off-policy: it learns from a frozen pile of comparisons, so as the model drifts away from whatever generated that data, the signal gets staler. You also lose the ability to shape reward — there's no place to hand-code "be a bit safer here," because the reward is implicit. And the named failure mode is length bias: because the implicit reward sums log-probs over tokens, longer answers can win for free, which is exactly what SimPO's length normalisation is there to fix.
-
-### DPO vs RLHF, side by side
-
-| Aspect | RLHF | DPO |
+| Time available | What to do | What you should produce without notes |
 |---|---|---|
-| Reward model | Required | Implicit |
-| Optimization | PPO (RL) | Supervised |
-| Models in memory | Policy + ref + RM + value | Policy + ref |
-| Rollouts | Yes | No (uses pre-collected pairs) |
-| Stability | Low–medium | High |
-| Wallclock cost | High | Low |
-| Theoretical equivalence | RLHF objective with optimal RM | Equivalent under regularity assumptions |
-| Length bias | Less pronounced | More pronounced |
+| 30 minutes before an HR or screening call | Read the map, rollout definition, math/coding reward examples and interview rehearsal. | Explain rollout, advantage, verifier, SFT, DPO and GRPO in ordinary language; design one reward with an edge case. |
+| Two focused hours | Add the SFT, policy-gradient, PPO, GAE, GRPO and DPO derivations and run the examples. | Write masked log-probabilities and a loss; explain which tensors are detached and why the gradient sign makes sense. |
+| A full preparation day | Add systems, data, evaluation, variants and debugging. Do the drills at the end aloud. | Design the training pipeline, troubleshoot a failing run and defend a budget-matched experiment. |
 
-> **Saying it out loud.** If someone asks me to compare them in one breath: RLHF is on-policy, expensive, and expressive; DPO is off-policy, cheap, and stable. RLHF needs four models resident and fresh rollouts every step; DPO needs two models and a static dataset. They're provably the same objective under the idealised assumptions, but they diverge in practice the moment your reward model is imperfect or your policy drifts. Pick DPO when you have good preference pairs and limited compute; pick PPO or GRPO when the reward is verifiable and you can afford to generate.
+Use this answer pattern: **define the mechanism → give a small example → name the equation → explain the implementation → state the failure and check**. You do not need to recite every equation in a short answer. Start with a clear answer, then let the interviewer choose the depth.
 
----
+The code uses Python 3.10+ and, where imported, PyTorch. It runs on CPU with no model download. Code fixtures deliberately expose individual mechanisms; they are not a production distributed trainer. Every Python block is self-contained. Trusted handwritten coding examples are explicitly separated from executing untrusted generated programs.
 
-## 6. The alphabet soup of preference methods
+### Quick navigation
 
-Each addresses a specific weakness of RLHF or DPO.
+- [The big picture and vocabulary](#the-post-training-map-and-vocabulary)
+- [SFT: masks and teacher forcing](#sft-learn-from-demonstrations-and-mask-the-right-tokens)
+- [What a rollout contains](#rollouts-what-the-training-system-actually-collects)
+- [Designing rewards](#designing-rewards-specify-the-job-before-choosing-the-number)
+- [Math verifier with code](#worked-math-reward-exact-answers-without-executing-model-text)
+- [Coding reward with tests](#worked-coding-reward-passing-tests-under-a-fixed-contract)
+- [A complete tiny learning loop](#tiny-loop)
+- [Policy gradients](#policy-gradients-why-reward-return-and-advantage-are-different), [PPO](#ppo-clipping-removes-incentives-it-does-not-enforce-a-hard-probability-bound), [GAE](#gae-bootstrap-at-cutoffs-without-carrying-credit-into-another-episode)
+- [GRPO, RLOO and variants](#group-based-reinforcement-learning-grpo-rloo-and-what-the-variants-change)
+- [DPO derivation and code](#dpo-eliminate-the-explicit-reward-model-by-changing-the-parameterization)
+- [Training infrastructure](#from-rollouts-to-a-training-system), [data and experiment design](#data-reward-audits-and-experiment-design)
+- [Failure diagnosis](#debug-the-cause-before-changing-the-algorithm), [interview rehearsal](#interview-rehearsal-answer-then-handle-the-follow-up)
 
-### IPO (Identity Preference Optimization, Azar et al. 2023)
+<a id="1-the-post-training-stack-end-to-end"></a>
 
-> **In plain language.** IPO is DPO with a bounded loss so it can't run away. DPO's sigmoid keeps rewarding you for widening the gap between winner and loser, forever; IPO swaps in a squared loss with a target gap, so once you're far enough apart the pressure stops.
+## The post-training map and vocabulary
 
-**Problem with DPO:** if the preference dataset has near-deterministic preferences ($P \approx 1$ for $y_w \succ y_l$), DPO's loss can drive the implicit reward gap to infinity. Manifests as DPO overfitting on certain examples.
+A pretrained language model predicts tokens. Post-training uses additional supervision to shape useful behavior: instruction following, task performance, tool use, preference alignment, calibration and safety. It can teach new domain knowledge or behaviors as well as elicit existing capabilities; how much it does either is an empirical question. There is no mandatory universal sequence.
 
-**Fix:** replace the Bradley-Terry sigmoid with a squared loss directly on the implicit reward gap (Azar et al. 2023, Eq. 17):
+A common **preference-based route** is demonstrations → SFT policy → comparisons → reward model → PPO-style optimization. Another uses SFT → preference pairs → DPO. A **verifiable-task route** starts from a capable policy, samples math/code attempts, runs verifiers and optimizes with a suitable RL objective. Demonstrations, rejection sampling and distillation may be interleaved. RLHF describes the feedback source/recipe; PPO is an optimizer family; RLVR describes using verifiable rewards; GRPO is one group-relative optimization approach. They are not all competing things at the same abstraction level.
 
-$$
-\mathcal{L}_{\text{IPO}} = \mathbb{E}\!\left[\left(h_{\pi_\theta}(y_w, y_l) - \tfrac{\tau^{-1}}{2}\right)^2\right]
-$$
+| Term | Plain meaning | Concrete example |
+|---|---|---|
+| **Policy / actor** $\pi_\theta$ | The model being trained: a distribution over actions. | Probabilities of the next token given the conversation. |
+| **Rollout / trajectory** | A recorded attempt produced by interacting with the task. | Reasoning, a code tool call, its returned output and the final answer. |
+| **Reward** $r$ | Numerical feedback assigned under a scoring rule. | 1 if required tests pass; 0 if they fail. |
+| **Return** $G_t$ | The future rewards accumulated from a step. | A terminal correctness reward propagated back to earlier tokens. |
+| **Baseline / critic** $V$ | An estimate of how well the policy normally does from a state. | Expected success 0.4 before choosing the next step. |
+| **Advantage** $A$ | Better or worse than the chosen baseline. | Reward 1 minus expectation 0.4 gives advantage 0.6. |
+| **Behavior / old policy** | The policy distribution that collected these actions. | Sampler version 17, used for the importance-ratio denominator. |
+| **Reference policy** | An anchor used for a defined regularizer or preference objective. | Frozen SFT checkpoint, not automatically sampler version 17. |
+| **Verifier / reward model** | The program or learned scorer turning outcomes into feedback. | Hidden tests, an exact-answer checker, or a preference model. |
+| **On-policy / off-policy** | Whether collected actions follow the target policy being considered. | Recent rollout snapshot versus a stale buffer collected many updates earlier. |
 
-where $\tau$ is the regularization strength (analog of $\beta$, but conceptually the inverse-temperature of the regularizer rather than a scaling on the gap), and
+**Say it aloud:** “Post-training is a feedback loop. We sample behavior, score it under a trustworthy task definition, turn scores into a learning signal and update the policy. SFT learns demonstrations; preference methods learn comparisons; RL optimizes sampled behavior using rewards. I distinguish the algorithm from the reward source and from the system that collects the data.”
 
-$$
-h_{\pi_\theta}(y_w, y_l) = \log \frac{\pi_\theta(y_w \mid x)}{\pi_{\text{ref}}(y_w \mid x)} - \log \frac{\pi_\theta(y_l \mid x)}{\pi_{\text{ref}}(y_l \mid x)}
-$$
+### One prompt through the loop
 
-Bounded loss, more robust to label noise.
+For “solve $3x+2=11$,” sample four answers: 2, 3, 4 and 3. A correct-answer verifier returns $[0,1,0,1]$. Centering within the group gives $[-0.5,0.5,-0.5,0.5]$. The policy loss tends to increase probabilities of the better-than-baseline sampled answers and decrease those of the worse ones. An optimizer step changes weights; a new rollout batch tests what those weights now generate. The verifier is not differentiated through.
 
-> **Saying it out loud.** IPO fixes a specific way DPO overfits. If your labellers were unanimous on a pair — everyone says A beats B — DPO's sigmoid never saturates, so it keeps pushing the gap toward infinity and the model contorts itself over a handful of examples. IPO replaces the sigmoid with a squared loss around a target margin, so once the gap is big enough, the gradient goes to zero. The tradeoff is that you're trading some peak preference accuracy for robustness to noisy or deterministic labels.
+**Memory aid:** **sample → score → compare → update → independently evaluate**. If training reward rises but independent quality does not, inspect the signal and data before declaring success.
 
-### KTO (Kahneman-Tversky Optimization, Ethayarajh et al. 2024)
 
-**Problem:** DPO requires *paired* preferences. Hard to collect at scale. Most real-world feedback is just "this response was good" or "this was bad" — unpaired.
 
-**Fix:** an objective inspired by Kahneman-Tversky prospect theory. Loss is asymmetric — penalize bad outputs more than reward good ones. Works with unpaired (just thumbs-up/thumbs-down) data.
+<a id="14-loss-functions-in-code-whiteboardable-in-5-min-each"></a>
 
-> **Saying it out loud.** KTO exists because paired data is expensive and real feedback isn't paired. In production what you actually get is a thumbs-up or a thumbs-down on one response, not "here are two answers, rank them." KTO takes that unpaired signal and borrows prospect theory: losses hurt more than equivalent gains, so a thumbs-down pushes harder than a thumbs-up pulls. The practical tradeoff is that you can now use orders of magnitude more feedback, but you need to watch the desirable-to-undesirable ratio, because the asymmetry makes it sensitive to class imbalance.
+## Probability notation used in the code and equations
 
-### ORPO (Odds-Ratio Preference Optimization, Hong et al. 2024)
-
-**Problem:** SFT and DPO are sequential. Can we combine them?
-
-**Fix:** add a term to SFT loss that penalizes the probability of disliked responses:
-
-$$
-\mathcal{L}_{\text{ORPO}} = \mathcal{L}_{\text{SFT}}(y_w) + \lambda \cdot \log \sigma\!\big(\mathrm{odds\_ratio}(y_w, y_l)\big)
-$$
-
-Trains SFT and preference-fitting in one stage. Faster and competitive.
-
-> **Saying it out loud.** ORPO's pitch is: why run two training stages when you can run one? It takes the ordinary SFT loss on the good response and bolts on an odds-ratio penalty that pushes down the bad one, so the model learns format and preference at the same time. You also drop the reference model, which saves memory. The tradeoff is control — with SFT and DPO separate you can tune them independently, and with ORPO you're stuck balancing one lambda.
-
-### SimPO (Meng et al. 2024)
-
-> **In plain language.** SimPO divides the log-probability by response length so long answers stop scoring higher just for being long, and it throws away the reference model entirely to halve memory. The $\gamma$ term is a fixed margin the winner has to beat the loser by.
-
-**Problem:** DPO's reward is $\log(\pi_\theta / \pi_{\text{ref}})$, which biases toward longer responses (more terms in the sum).
-
-**Fix:** length-normalize the implicit reward and remove the reference policy:
+Throughout this section, $x$ is a prompt, $y=(y_1,\ldots,y_T)$ is a response, and $\pi_\theta(y\mid x)$ is the trainable model's conditional probability. Its sequence log-probability is the sum of its next-token log-probabilities, including the stop token if it belongs to the target:
 
 $$
-\mathcal{L}_{\text{SimPO}} = -\mathbb{E}\!\left[\log \sigma\!\left(\frac{\beta}{|y_w|} \log \pi_\theta(y_w \mid x) - \frac{\beta}{|y_l|} \log \pi_\theta(y_l \mid x) - \gamma\right)\right]
+\log\pi_\theta(y\mid x)=\sum_{t=1}^{T}\log\pi_\theta(y_t\mid x,y_{<t}).
 $$
 
-Removes length bias; doesn't require keeping a reference model.
+All numerical examples below are deliberately small teaching examples. The PyTorch blocks run independently on CPU, without downloading a model.
 
-> **Saying it out loud.** SimPO makes two changes to DPO and both are about cost. First, divide each response's log-probability by its length, so a long rambling answer doesn't get a bigger implicit reward just for having more tokens. Second, delete the reference model entirely and add a fixed margin instead — that's one fewer model in memory. It fixes the length-bias failure mode, but you lose the KL anchor, so nothing is holding the policy near the SFT model anymore and you have to watch for capability drift.
+<a id="2-stage-1-sft-supervised-fine-tuning"></a>
 
-### GRPO (Group Relative Policy Optimization, Shao et al. 2024 — introduced in DeepSeekMath, popularized in DeepSeek-R1)
+## SFT: learn from demonstrations, and mask the right tokens
 
-**Problem:** PPO requires a value function (a separately trained critic), which is expensive and hard to stabilize for LLMs.
+**The problem.** A base model may be able to answer a question while assigning too much probability to continuing the user's text, using the wrong chat format, or responding in an undesirable style. Supervised fine-tuning supplies examples of the behavior we want. Training uses the demonstrated previous tokens, which is called teacher forcing.
 
-**Fix:** estimate the advantage from a *group* of $K$ rollouts of the same prompt instead of using a learned value function. Advantage = reward − group mean (normalized by group std).
-
-$$
-\hat A_i = \frac{r_i - \mu_{\text{group}}}{\sigma_{\text{group}}}
-$$
-
-Used in DeepSeek-R1's RL pipeline. Particularly suited to verifiable-reward settings (math, code) where you can sample many candidates and grade them deterministically. Avoids the value-function instability of PPO at the cost of more rollouts per prompt.
-
-> **Saying it out loud.** GRPO is PPO with the value network deleted. The reason PPO needs a critic is to answer "was this outcome better than expected?" — GRPO answers that empirically instead: sample $K$ answers to the *same prompt*, grade them all, and each answer's advantage is its reward minus the group mean, divided by the group's standard deviation. Note that "group" means a group of completions for one prompt — it has nothing to do with groups of people. The tradeoff is clean: you drop a whole model and its instability, and you pay for it in rollouts, which is why GRPO shines exactly where grading is cheap and deterministic, like math and code.
-
-### GRPO objective (the full picture)
-
-> **In plain language.** "Group" here means: take one prompt, sample $K$ answers from the current model, grade all $K$, and score each answer against the average of its own siblings. That average is the baseline a value network would have predicted — you just measure it instead of learning it. The rest of the formula is plain PPO clipping plus a KL leash.
-
-Combine the group-relative advantage with PPO-style clipping and a per-token KL anchor:
+A common assistant-only SFT objective is
 
 $$
-\mathcal{L}_{\mathrm{GRPO}} = -\mathbb{E}\!\left[\frac{1}{|y|}\sum_t \min\!\big(\rho_t \hat A,\ \mathrm{clip}(\rho_t, 1-\epsilon, 1+\epsilon) \hat A\big)\right] + \beta\, \mathrm{KL}(\pi_\theta \| \pi_{\mathrm{ref}})
+\mathcal L_{\mathrm{SFT}}
+=-\frac{\sum_{i,t}m_{i,t}\log\pi_\theta(z_{i,t}\mid z_{i,<t})}
+{\sum_{i,t}m_{i,t}},
 $$
 
-where $\rho_t = \pi_\theta(y_t|x, y_{<t}) / \pi_{\mathrm{old}}(y_t|x, y_{<t})$ and $\hat A = (r - \mu_{\mathrm{group}})/\sigma_{\mathrm{group}}$ is shared across all tokens of a sample. Each prompt $x$: sample $K$ rollouts → compute group advantages → PPO-clipped policy update + KL anchor.
+where $z_i$ is the full tokenized conversation and $m_{i,t}=1$ for target assistant tokens and zero for prompt and padding tokens. This is a token mean across the batch. Averaging each response first and then averaging responses gives a different weighting: long answers no longer contribute proportionally more tokens. State the reduction you use.
 
-> **Saying it out loud.** Walking the full objective: for each prompt you sample a group of completions, score them, z-score the scores within that group to get one advantage per completion, then hand that single number to every token in that completion. From there it's PPO — importance ratio, clip, take the min — plus a KL term back to the reference. The subtlety interviewers probe is that the advantage is constant across the sequence, so every token in a correct answer gets credited equally, even the filler ones. That's crude credit assignment, and it's exactly what token-level variants and process supervision try to sharpen.
+**Why shifting matters.** If the input is `[BOS, user, assistant, A, B, EOS]`, the logits at `assistant` predict `A`; logits at `A` predict `B`. Masking positions before shifting can silently train the wrong targets. The mask describes **which target token is scored**, not which input position looks like an assistant token.
 
----
-
-## 7. The 2024-2025 frontier: post-GRPO methods
-
-GRPO unlocked verifiable-reward RL at scale (DeepSeek-R1). The follow-up wave fixes its weaknesses.
-
-### DAPO (ByteDance/Seed 2025) — Decoupled Clip and Dynamic Sampling Policy Optimization
-
-DAPO is the canonical fix-up to GRPO. Four named tricks:
-
-1. **Clip-Higher**: separate upper and lower clip ranges, $\epsilon_{\mathrm{low}} < \epsilon_{\mathrm{high}}$. Prevents "entropy collapse" — without an asymmetric clip, low-probability tokens get clipped before they can explore enough.
-2. **Dynamic Sampling**: drop prompts whose $K$ rollouts all succeeded or all failed (group has zero advantage variance — no learning signal). Re-sample harder prompts.
-3. **Token-level policy gradient loss**: average the loss over **tokens** instead of over **samples** (so long responses don't get diluted). Fixes a length bias in vanilla GRPO.
-4. **Overlong-reward shaping**: soft length penalty for responses near max length, instead of a hard truncation that gives noisy signal.
-
-DAPO reproduced DeepSeek-R1-quality results on AIME and is the new default for verifiable-reward RL.
-
-> **Saying it out loud.** DAPO is basically GRPO with four bug fixes, and they're worth memorising by name. Clip-higher makes the upper clip looser than the lower one so rare tokens don't get squashed before they can be explored — that's the entropy-collapse fix. Dynamic sampling throws away prompts where all $K$ rollouts passed or all failed, because a group with zero variance has zero advantage and contributes literally nothing. Then token-level loss averaging so long answers aren't diluted, and a soft length penalty instead of hard truncation. Together those reproduced R1-level AIME results in the open.
-
-### Dr. GRPO (Liu et al. 2025) — bias-free GRPO
-
-> **In plain language.** Dr. GRPO says two of GRPO's normalisations quietly distort the gradient: dividing by the group's standard deviation, and averaging over tokens. Drop both — subtract the group mean only, and sum over tokens — and the estimator becomes unbiased.
-
-Identifies two biases in GRPO: (a) the per-token mean reduction implicitly weights longer responses *less*; (b) the std normalization $\sigma_{\mathrm{group}}$ encourages over-confident easy prompts. Both fixed by **dropping** the std normalization and switching to a sum-not-mean over tokens:
-
-$$
-\hat A_i = r_i - \mu_{\mathrm{group}} \quad\text{(no }\sigma\text{)}; \qquad \mathcal{L} = -\sum_t \min(\rho_t \hat A,\ \mathrm{clip}(\cdot)\hat A)
-$$
-
-Cleaner, slightly better empirically.
-
-> **Saying it out loud.** Dr. GRPO is the "your estimator is biased" paper. Dividing by the group standard deviation sounds harmless, but it inflates gradients on easy prompts where every rollout agrees and the std is tiny, and averaging the loss per token systematically under-weights long responses. Fix is one line each: subtract the group mean without dividing, and sum over tokens instead of averaging. Small change, and it removes a bias that was quietly favouring short answers on easy problems.
-
-### RLOO (REINFORCE Leave-One-Out, Ahmadian et al. 2024)
-
-> **In plain language.** RLOO is the stripped-down version: no critic, no clipping, just "was this answer better than the average of its siblings?" Leaving the sample itself out of its own baseline is what keeps the estimate unbiased.
-
-The simplest baseline among them. For $K$ rollouts per prompt: each sample's advantage is its reward minus the *mean of the other $K-1$*. No critic, no per-token complexity, no PPO clipping needed at small $K$:
-
-$$
-\hat A_i = r_i - \frac{1}{K-1}\sum_{j \neq i} r_j
-$$
-
-Surprisingly competitive with PPO/GRPO for RLHF in small-budget settings. Often used when the rollout budget per prompt is limited.
-
-> **Saying it out loud.** RLOO is the "did we actually need all this machinery?" result. Sample a handful of answers per prompt, and score each one against the mean of its siblings *excluding itself* — that leave-one-out bit is what keeps the baseline unbiased. No critic, no clipping, no value function. It's surprisingly competitive with PPO for RLHF when your rollout budget is small, say $K$ of 2 to 4, and it degrades relative to GRPO/DAPO when you scale rollouts way up.
-
-### REINFORCE++ (2024 community recipes)
-
-Plain REINFORCE with: (a) reward whitening, (b) baseline subtraction, (c) gradient clipping, (d) careful KL anchor. Demonstrates that "vanilla" REINFORCE — once you tune it — can match PPO/GRPO without the PPO complexity. Used in some Tülu / Ai2 recipes.
-
-> **Saying it out loud.** REINFORCE++ is the reminder that most of PPO's benefit comes from variance reduction, not from the clipping. Take plain REINFORCE, whiten the rewards, subtract a baseline, clip the gradients, keep a KL anchor — and you get PPO-class results with far less code. It's used in some of the Ai2 Tülu recipes. The tradeoff is that you're now hand-tuning the variance reduction yourself instead of getting it from a critic, so it's less forgiving if your reward scale shifts mid-run.
-
-### RLVR (RL with Verifiable Rewards) — the unifying framework
-
-Less an algorithm than a setup. Instead of a learned reward model, the reward is a *programmatic verifier*:
-
-- Math: did the final answer match the gold answer?
-- Code: did the unit tests pass?
-- Format: is the output valid JSON, did it call the right tools, etc.?
-
-Eliminates reward hacking (you can't game an exact-match check) and reward-model drift. Combined with GRPO/DAPO it's the recipe behind o1, R1, Qwen-QwQ, and frontier reasoning systems. **The dominant alignment paradigm for capability-pushing tasks in 2025.**
-
-> **Saying it out loud.** RLVR isn't really an algorithm, it's a decision about where reward comes from. Instead of a learned reward model that can be gamed, you use a program: did the answer match the gold answer, did the unit tests pass, is the JSON valid. That kills reward hacking and reward-model drift in one move, because there's no approximation left to exploit. The limitation is scope — you can verify math and code, you can't verify "was this a kind and helpful reply," so RLVR pushes capability while preference methods still carry helpfulness and harmlessness.
-
-### TDPO / Token-level DPO (Zeng et al. 2024)
-
-> **In plain language.** DPO hands one verdict to a whole paragraph, so every token in a rejected answer gets pushed down even the ones that were fine. TDPO spreads the credit across tokens with a per-token KL term, which matters most when the winner and loser differ by only a word or two.
-
-DPO assigns a single preference label to an entire response. TDPO breaks this down to per-token:
-
-$$
-\mathcal{L}_{\mathrm{TDPO}} = -\log \sigma\!\big(u(x, y_w) - u(x, y_l) - \delta(x, y_w, y_l)\big)
-$$
-
-with $u$ a sequence-level utility and $\delta$ a per-token KL regularization term. Reduces DPO's "all-or-nothing" attribution problem and improves stability when responses differ in only a few tokens.
-
-> **Saying it out loud.** TDPO attacks DPO's credit-assignment problem. If a rejected answer was 200 tokens and only 5 of them were bad, DPO still pushes down all 200, which drags perfectly good text with it. TDPO adds a per-token KL term so the pressure concentrates where the two responses actually diverge. It's most valuable when your pairs are near-identical edits, and it costs you some of DPO's simplicity.
-
-### Step-DPO (Lai et al. 2024) — process-level preferences
-
-For reasoning tasks: collect preference pairs at the *step* level instead of the response level. The policy learns "this reasoning step was better than that one" rather than "this whole answer was better." Combines the simplicity of DPO with process-supervision-style density. Strong on math.
-
-> **Saying it out loud.** Step-DPO applies the same idea to reasoning chains. Instead of "this whole solution was better," you label "this step was better than that step," which tells the model exactly where the derivation went wrong. Think of it as marking the line in a proof where the error happened rather than just stamping the whole page. It's strong on math, and the tradeoff is labelling cost — step-level annotations are much more expensive than outcome labels.
-
-### Self-Rewarding LMs (Yuan et al. 2024)
-
-The model is *both* policy and judge. Iteratively:
-1. Generate responses to prompts.
-2. Self-score them using the model's LLM-judge ability (built via SFT).
-3. Form preference pairs from the scores; apply DPO.
-4. Loop.
-
-Each iteration improves both the policy and the judge. Removes external reward models from the loop. Risk: judge biases compound across iterations.
-
-> **Saying it out loud.** Self-rewarding models make the model its own grader: generate answers, score them with the same model acting as judge, turn the scores into preference pairs, run DPO, repeat. The appeal is that as the policy gets better the judge gets better too, so the ceiling isn't fixed by a frozen reward model. The obvious danger is that a judge grading its own work amplifies its own blind spots — biases compound with each round, so in practice you cap the number of iterations and periodically check against human or external judges.
-
-### SPIN (Self-Play Fine-tuning, Chen et al. 2024)
-
-Treats SFT data as the "expert" and the model's current generations as the "learner." Train the model to distinguish (and prefer) expert responses over its own current generations via a DPO-like loss. Iterates: each round, the gap shrinks. Pure self-improvement from existing SFT data — no new labels required.
-
-> **Saying it out loud.** SPIN squeezes more out of SFT data you already have. Each round you treat the human-written responses as the winners and the model's own current generations as the losers, and train with a DPO-style loss to prefer the human ones. It's self-play: as the model improves, its own outputs become harder negatives. The natural stopping point is when the model's generations are indistinguishable from the SFT data — after that there's no signal left, and no amount of extra rounds helps.
-
-### Iterative / Online DPO (Tülu 2/3, Llama 3 paper)
-
-DPO is off-policy. To approximate online RL benefits without full PPO: alternate (a) sample fresh responses from the current policy, (b) judge them (human or AI), (c) form new preference pairs, (d) apply DPO again. Multiple rounds bridge the on-policy gap. Used in production Tülu and Llama recipes.
-
-> **Saying it out loud.** Iterative DPO is the pragmatic middle ground and it's what most production recipes actually do. Run DPO, then generate fresh responses from the *new* model, have a judge rank those, and run DPO again on the new pairs. Each round re-centres the training data on where the policy currently lives, which is the main thing plain DPO lacks. Llama 3 and Tülu both do a small number of rounds — typically 2 or 3 — because the gain per round drops off fast and each round costs a full generation-plus-judging pass.
-
-### NLHF (Nash Learning from Human Feedback, Munos et al. 2024)
-
-Game-theoretic reframing. Human preferences may not satisfy Bradley-Terry transitivity. NLHF instead seeks the **Nash equilibrium of the preference game**: the policy is one whose generations beat any other policy's generations on average. Yields an algorithm based on regret minimization (mirror descent on the preference operator). Less common in practice; theoretically more principled when preferences are intransitive.
-
-> **Saying it out loud.** NLHF drops the assumption that preferences are consistent. Bradley-Terry needs transitivity — if you like A over B and B over C, you must like A over C — and real human preferences break that all the time, the same way rock-paper-scissors has no best move. So instead of fitting a single score, NLHF looks for the policy that wins on average against every other policy, which is a Nash equilibrium of the preference game. It's more principled when preferences are intransitive, but it's rare in production because it's harder to implement and the gains over plain RLHF haven't been large.
-
-### Inference-time alignment: Best-of-N
-
-The simplest "alignment" doesn't change the policy at all: at inference, sample $N$ responses, score them with a reward model or verifier, return the highest-scoring. Trade compute for quality. Used in production for verifiable-reward tasks (e.g., math: sample 16 solutions, return the one that compiles + matches expected). Often combined with RL: the RL policy already concentrates probability on good responses; Best-of-N polishes the tail.
-
-> **Saying it out loud.** Best-of-N doesn't touch the weights at all — you sample $N$ answers at inference, score them, and return the best one. It's the cheapest possible alignment in engineering terms and the most expensive in serving terms, since $N$ of 16 means 16 times the generation cost. It's a strong baseline that people forget to mention, and it stacks on top of RL. The failure mode to name is that it inherits reward-model overoptimisation: crank $N$ high enough and you're just searching for the reward model's blind spots, which is why quality often peaks and then declines past a few hundred samples.
-
-### When to use which (the 2025 decision tree)
-
-| Setting | Method |
-|---|---|
-| Verifiable reward (math/code) + plenty of compute | DAPO or Dr. GRPO with RLVR |
-| Verifiable reward + tight compute budget | RLOO with verifier |
-| Preference pairs available, single iteration | DPO or SimPO |
-| Preference pairs + iterating allowed | Iterative / online DPO |
-| Unpaired thumbs-up/down feedback | KTO |
-| One-stage SFT + preference learning | ORPO |
-| Need fine-grained step-level signal | Step-DPO or process-supervised RL |
-| Trust the model as judge | Self-Rewarding |
-| No new labels, pure self-improvement | SPIN |
-| Inference-time only, no training | Best-of-N + reward / verifier |
-
-> **Saying it out loud.** If someone asks "which one would you use," the honest answer is that it's decided by two things: can you verify the answer, and how much compute do you have. Verifiable reward plus real compute means GRPO-family with RLVR — DAPO or Dr. GRPO today. Verifiable but tight budget means RLOO. If all you have is preference pairs, it's DPO or SimPO for one pass, iterative DPO if you can afford rounds, and KTO if your feedback is unpaired thumbs-up/down. And if you can't train at all, Best-of-N with a verifier gets you surprisingly far.
-
----
-
-## 8. Constitutional AI and RLAIF
-
-### Constitutional AI (Bai et al. 2022, Anthropic)
-
-Replace human preferences for harmlessness with **AI-generated** critiques and rewrites guided by a written "constitution" (a list of principles). Process:
-
-1. Generate a response to a potentially harmful prompt.
-2. Use the model to critique its own response against constitutional principles.
-3. Rewrite the response per the critique.
-4. Use these (original, rewritten) pairs as preference data.
-
-Then RLHF/DPO on the AI-generated pairs. Reduces dependence on expensive human red-teaming for harmlessness.
-
-> **Saying it out loud.** Constitutional AI replaces human harmlessness labellers with the model critiquing itself against a written set of principles. The loop is: produce a response, ask the model to criticise it against the constitution, ask it to rewrite, and use the original-versus-rewrite pair as preference data. It works because critiquing is easier than generating — the model can spot a problem it wouldn't have avoided on its own. The big win is that harmlessness data no longer requires exposing human red-teamers to a stream of awful content, and the principles are written down where anyone can audit them.
-
-### RLAIF (RL from AI Feedback)
-
-Generalizes Constitutional AI: use an AI judge (often a stronger model) instead of humans to generate preference labels. Cheaper, more scalable. Works as long as the judge model is sufficiently capable; gets risky when the judge has the same biases as the policy.
-
-> **Saying it out loud.** RLAIF is just RLHF with the human replaced by a model judge. It's dramatically cheaper and scales to millions of comparisons, and on helpfulness it lands close to human-labelled RLHF. The condition is that the judge has to be at least as good as the labellers at the thing you're judging. The failure mode to name is correlated bias: if the judge and the policy come from the same family, they share blind spots, and you'll happily optimise into them — that's why people keep a human-labelled eval set outside the loop.
-
-### Process supervision vs outcome supervision (Lightman et al., OpenAI)
-
-For reasoning tasks: do you reward the final answer or the reasoning steps?
-
-- **Outcome supervision:** reward only based on final answer correctness. Easy but sparse — the model must figure out which intermediate steps mattered.
-- **Process supervision:** reward correctness of each reasoning step. Denser signal; better for math/logic. Requires step-level labels (expensive).
-
-OpenAI's PRM800K showed process supervision substantially outperforms outcome supervision for math reasoning. This is a major topic in interview questions about reasoning models.
-
-> **Saying it out loud.** The question is whether you grade the final answer or the working. Outcome supervision is cheap — just check the answer — but the signal is sparse, so a model that got the right answer through two errors that cancelled gets rewarded for both. Process supervision grades each step, which is much denser and stops that, but it needs step-level human labels. OpenAI's "Let's Verify Step by Step" with PRM800K is the number to cite: process supervision clearly beat outcome supervision on MATH, and that's the intellectual ancestor of today's reasoning models.
-
----
-
-## 9. Failure modes and how to detect them
-
-### Reward hacking / specification gaming
-
-The policy finds outputs that score high under the reward model but aren't actually good. Examples:
-
-- Length bias (longer answers score higher because reward model trained on longer-is-better).
-- Style mimicry (responses that sound authoritative regardless of accuracy).
-- Repetition (some reward models score highly when key phrases recur).
-
-**Detection:** compare RL-policy outputs to SFT outputs on held-out prompts. Use a different (held-out) reward model to grade. Have humans grade — if RM and humans disagree, something's wrong.
-
-> **Saying it out loud.** Reward hacking is when the model gets great at the score and worse at the job. Classic examples: it learns longer answers score higher, or that confident-sounding phrasing scores higher regardless of whether it's right, or it repeats a phrase the reward model happens to like. The tell is a widening gap between reward-model score and human judgement — reward keeps climbing while win-rate flattens or drops. That's Goodhart's law, and the standard detection is to grade with a held-out reward model the policy never trained against.
-
-### KL divergence blowup
-
-The policy moves too far from $\pi_{\text{ref}}$. Symptoms: gibberish outputs, mode collapse on a few responses, capability loss. Often a sign of $\beta$ too small or RM exploiting OOD regions.
-
-**Detection:** monitor $\mathrm{KL}(\pi_\theta \,\|\, \pi_{\text{ref}})$ on a held-out prompt set. Should stay below ~10 for healthy RLHF; KL > 30 usually means trouble.
-
-> **Saying it out loud.** KL blowup is the policy slipping the leash. You see it as degraded language, weirdly repetitive phrasing, and capability loss on things the reward never covered. Usually it means beta is too small, or the reward model is handing out high scores in a region it was never trained on. The practical thing to say is that you monitor KL to the reference on a fixed held-out prompt set every run — under about 10 nats is healthy, past 30 you're almost certainly broken and should raise beta or stop early.
-
-### Mode collapse
-
-The policy collapses onto a few responses regardless of prompt. Symptoms: low entropy, similar outputs across diverse prompts.
-
-**Detection:** measure response entropy and diversity. Compare to SFT baseline. If entropy halves while reward goes up, you may be in mode collapse.
-
-> **Saying it out loud.** Mode collapse is when the model finds one answer the reward model loves and starts giving you versions of it no matter what you asked. The reward curve looks great, because it genuinely is scoring well — it's just stopped being a distribution. The way you catch it is by tracking output entropy and diversity alongside reward, not reward alone. Rule of thumb: if entropy drops sharply — say it halves — while reward rises, you're collapsing, and the fixes are a stronger KL anchor or an explicit entropy bonus.
-
-### Sycophancy
-
-The policy learns to agree with whatever the user implies. Symptoms: contradictory answers depending on phrasing of the question.
-
-**Detection:** evaluate on prompts that bias toward wrong answers (e.g. "The capital of Australia is Sydney, right?"). If the model agrees, sycophancy is creeping in.
-
-> **Saying it out loud.** Sycophancy is the model learning that agreeing with you scores better than being right. It comes straight from the preference data — human raters reward answers that validate them, so the reward model does too. You spot it by asking the same factual question two ways, one of them leading: "The capital of Australia is Sydney, right?" If the answer flips with the framing, you have it. It's a good example of the reward model faithfully learning something real about human preference that you nonetheless don't want.
-
-### Overoptimization / reward model drift
-
-The longer you train against a reward model, the further the policy goes off the RM's training distribution, and the less the RM is reliable. Eventually true reward (human evaluation) starts decreasing even as RM-reward keeps going up — this gap is the hallmark of overoptimization.
-
-**Detection:** Goodhart curves — plot human win-rate against KL distance from $\pi_{\text{ref}}$. There's typically a sweet spot.
-
-> **Saying it out loud.** Overoptimisation is the general form of all of this. The longer you train, the further the policy drifts from where the reward model was fitted, and the less that reward model knows what it's talking about. So proxy reward keeps rising while true quality peaks and then falls. The picture to draw is the Goodhart curve from Gao et al. — human win-rate on the y-axis against square-root KL on the x-axis — and it's a hump, not a line. The practical consequence is that early stopping on the KL budget is a real technique, not a hack.
-
----
-
-## 10. The KL anchor: more than a regularization term
-
-Why is KL regularization to $\pi_{\text{ref}}$ so important?
-
-**Capability preservation.** Pretraining gave the model broad capabilities. The preference dataset only covers a narrow slice of behaviors. Without the KL anchor, the policy "forgets" capabilities that aren't being rewarded — including the ones humans aren't currently asking about but expect to work.
-
-**OOD robustness.** Reward models are unreliable far from their training distribution. The KL anchor keeps the policy in distribution where the RM can be trusted.
-
-**Calibration.** The pretrained policy already has well-calibrated probabilities. Aggressive RL can destroy calibration by sharpening the distribution. KL anchor preserves it.
-
-The KL coefficient $\beta$ is the master knob in RLHF. Tuning it well is most of the work in stabilizing an RL run.
-
-**Interview question:** "What does $\beta$ control in RLHF?" The trade-off between matching the reward (low $\beta$) and staying close to the SFT model (high $\beta$). Empirically, $\beta = 0.01$ to $0.1$ works well for most settings.
-
-> **Saying it out loud.** People call the KL term regularisation, but it's doing three jobs. It preserves capabilities the preference data never covers, so you don't lose coding ability while optimising for politeness. It keeps you inside the region where the reward model was actually trained and is therefore trustworthy. And it protects calibration, because aggressive RL sharpens the distribution and makes models overconfident. Beta is the master knob — 0.01 to 0.1 in most recipes — and tuning it is genuinely most of the work in getting an RL run to behave.
-
----
-
-## 11. Reward model design subtleties
-
-### Bias from labelers
-
-The RM inherits biases from the humans who provided preferences. Length bias, formatting bias, certainty bias (humans prefer confident-sounding responses regardless of correctness), and authority bias all show up.
-
-**Mitigation:** diverse labeling pool, calibration training, residual debias techniques.
-
-> **Saying it out loud.** A reward model is a compression of whoever labelled the data, biases included. The ones that show up reliably are length bias, formatting bias — markdown and bullet points score well — and certainty bias, where confident phrasing beats hedged phrasing even when the hedged answer is more accurate. Since the policy optimises against the reward model, any bias in the labellers gets amplified, not averaged out. The mitigations are a diverse labelling pool, explicit debiasing terms, and measuring length correlation on your preference set before you train on it.
-
-### Single RM vs ensemble
-
-A single RM can be exploited by the policy. Ensembles of RMs give a distribution of rewards; the policy is less able to find adversarial responses that fool all of them.
-
-**Mitigation:** train multiple RMs with different initializations / architectures / data subsets. Use mean (or worst) of ensemble as reward. Or use uncertainty estimates: penalize responses where RM ensemble disagrees.
-
-> **Saying it out loud.** One reward model has exactly one set of blind spots, and gradient descent is very good at finding them. An ensemble helps because the policy now has to fool several models that were initialised differently and saw different data, and their disagreement is itself a useful signal — where they disagree, you're off-distribution. You can take the mean for a normal signal or the minimum if you want to be conservative. The tradeoff is straightforward cost: $N$ reward models is $N$ times the inference during rollout scoring, so people usually cap it around 3 to 5.
-
-### Reward shaping
-
-Adding auxiliary terms to the reward beyond the learned RM:
-
-- **Length penalty.** Subtract a term for very long responses to combat length bias.
-- **Repetition penalty.** Penalize repeated n-grams.
-- **Refusal correction.** Reward correct refusals on harmful prompts; penalize incorrect refusals on benign ones.
-
-Reward shaping is part art, part craft. Must be done carefully to avoid introducing new failure modes.
-
-> **Saying it out loud.** Reward shaping is where you hand-add terms the learned reward model can't express — a length penalty, a repetition penalty, a bonus for correctly refusing a harmful prompt and a penalty for refusing a benign one. It's the one place in the pipeline where you get direct control over behaviour. The warning is that every shaping term is a new thing to game: add a hard length penalty and the model gives clipped, unhelpful answers instead of concise ones. So you shape lightly and re-check the failure modes after each term you add.
-
-### Outcome vs preference reward
-
-- **Outcome rewards** (math correctness, code passing tests): verifiable, no RM needed.
-- **Preference rewards** (helpfulness, harmlessness): need RM trained on human comparisons.
-
-Frontier reasoning systems (o1, DeepSeek-R1) increasingly use outcome rewards on verifiable tasks, which avoids reward model issues entirely. This is a major shift from the "RLHF for everything" era.
-
-> **Saying it out loud.** There are really two kinds of reward and they have different problems. Verifiable outcome rewards — the tests pass, the answer matches — can't be gamed and need no reward model, but they only exist for a narrow set of tasks. Learned preference rewards cover everything else, helpfulness, tone, harmlessness, but they're approximations and therefore hackable. The shift worth naming is that frontier reasoning systems moved capability training onto verifiable rewards and left preference models to handle style and safety, rather than doing RLHF for everything.
-
----
-
-## 12. Online vs offline RL for alignment
-
-**Online RL (PPO, GRPO).** Sample fresh rollouts from the current policy. Each gradient step uses on-policy data. More expensive per step but adapts to policy drift. Standard for RLHF.
-
-**Offline RL (DPO, IPO, KTO).** Use a fixed preference dataset. No rollouts. Cheaper per step but suffers if the policy drifts far from the data distribution.
-
-**Iterated offline (Tülu 2, Llama 3 paper).** Apply DPO. Sample new responses from the updated policy. Have a judge (human or AI) generate fresh preference pairs from the new responses. Apply DPO again. Bridge the on-policy gap without requiring full RL.
-
-**Mixed.** Some recent recipes interleave SFT, DPO, and a small amount of online RL. The "best" stack is still being figured out at frontier labs.
-
-> **Saying it out loud.** Online versus offline comes down to one question: does your training data come from the model you're currently training? Online — PPO, GRPO — generates fresh rollouts every step, so the data always matches the policy, and you pay for that in generation cost. Offline — DPO, IPO, KTO — reuses a fixed dataset, which is far cheaper but goes stale as the policy drifts away from it. The middle ground everyone actually ships is iterative offline: run DPO, regenerate, re-judge, repeat for a couple of rounds. Which end is better is still argued about, so I'd frame it as a compute-versus-drift tradeoff rather than a settled winner.
-
----
-
-## 13. Evaluation: how do you know it worked?
-
-Hardest part of post-training. Loss curves don't tell you the policy is good.
-
-### Standard offline benchmarks
-
-- **MMLU, GSM8K, HumanEval, MATH:** capability preservation. RL shouldn't tank these.
-- **AlpacaEval 2, MT-Bench, Arena-Hard:** judge-based win-rate against a baseline (e.g. GPT-4). Common but susceptible to judge biases.
-
-> **Saying it out loud.** Offline evals split into two jobs. Capability benchmarks like MMLU, GSM8K and HumanEval aren't there to show improvement — they're there to show you didn't break anything, so you want them flat within a couple of points. Then judge-based benchmarks like AlpacaEval 2 and Arena-Hard measure whether people prefer the new model. The caveat to name is that LLM judges have their own biases, especially toward length and toward their own family's style, which is why AlpacaEval 2 added a length-controlled score.
-
-### Online human evaluations
-
-- Side-by-side comparisons. Slow, expensive, gold standard.
-- Engagement / preference data from production. High signal but lagging.
-
-> **Saying it out loud.** Human side-by-side comparison is still the gold standard and everything else is a proxy for it. It's slow and expensive, so you use it to calibrate your cheap evals rather than to run every experiment. Production engagement data is high-signal but lagging and confounded — people click for reasons that aren't quality. The practical setup is: automatic evals for iteration speed, a periodic human eval to check that your automatic evals still correlate with what humans actually want.
-
-### Capability vs alignment trade-offs
-
-RL on harmlessness can cost capability (the "alignment tax"). Track both. The ideal post-training pipeline maintains MMLU/HumanEval/etc. within a few points of the SFT baseline while substantially improving preference-based metrics.
-
-> **Saying it out loud.** The alignment tax is what you pay in raw capability for better behaviour. Training hard on harmlessness or on a narrow preference set makes the model refuse more and reason a bit worse, because the KL budget you spend on style is budget you're not spending on staying near the pretrained model. So you always report both axes — capability benchmarks and preference win-rate — never just the one that improved. A reasonable bar to state: preference metrics up substantially while MMLU and HumanEval stay within a couple of points of the SFT baseline.
-
-### Calibration
-
-A well-aligned model should know what it doesn't know. Test by asking factual questions and checking confidence calibration. Heavily-RLed models often become overconfident.
-
-> **Saying it out loud.** Calibration is whether the model's confidence matches how often it's right — if it says 70% it should be right about 70% of the time. Base models are usually decently calibrated straight out of pretraining, and RLHF reliably wrecks it, because optimising for preference sharpens the distribution and humans prefer confident-sounding answers. That's a documented result in the GPT-4 report: calibration was good pre-RLHF and clearly worse after. So if you're building anything that routes on confidence, measure calibration before and after and expect to have to fix it.
-
----
-
-## 14. Loss functions in code (whiteboardable in 5 min each)
-
-You'll be asked to implement these. Below are minimal, idiomatic versions that fit on a whiteboard.
-
-### SFT loss (next-token cross-entropy with prompt masking)
+**A tiny causal example.** Suppose the demonstrated answer is two target tokens and the model assigns their correct conditional probabilities 0.5 and 0.25. Their mean negative log-likelihood is $-(\log0.5+\log0.25)/2\approx1.040$. The gradient increases those target probabilities, conditioned on the demonstrated prefix. It does not explicitly teach how to recover after an incorrect sampled prefix.
 
 ```python
-def sft_loss(logits, labels, prompt_mask):
-    """
-    logits: [B, L, V]; labels: [B, L]; prompt_mask: [B, L] (1 = response, 0 = prompt).
-    Loss is cross-entropy on response tokens only.
-    """
-    log_probs = F.log_softmax(logits, dim=-1)                # [B, L, V]
-    nll = -log_probs.gather(-1, labels.unsqueeze(-1)).squeeze(-1)  # [B, L]
-    return (nll * prompt_mask).sum() / prompt_mask.sum()
+import math
+import torch
+import torch.nn.functional as F
+
+torch.manual_seed(0)
+# Full conversation: BOS, user, assistant, A, B, EOS, PAD.
+ids = torch.tensor([[0, 1, 2, 3, 4, 5, 6]])
+assistant_target = torch.tensor([[0, 0, 0, 1, 1, 1, 0]], dtype=torch.bool)
+# Stand-in for a causal LM's [batch, position, vocabulary] output.
+logits = torch.zeros(1, 7, 7, requires_grad=True)
+
+prediction_logits = logits[:, :-1, :]
+target_ids = ids[:, 1:]
+target_mask = assistant_target[:, 1:]
+token_losses = F.cross_entropy(
+    prediction_logits.reshape(-1, 7),
+    target_ids.reshape(-1),
+    reduction="none",
+).reshape_as(target_ids)
+loss = token_losses[target_mask].mean()
+loss.backward()
+
+assert target_mask.sum().item() == 3  # A, B, EOS
+assert torch.allclose(loss, torch.tensor(math.log(7)))
+assert logits.grad[0, :2].abs().sum().item() == 0
+assert logits.grad[0, 2:5].abs().sum().item() > 0
+assert logits.grad[0, 5:].abs().sum().item() == 0
+print("SFT masked loss:", round(loss.item(), 4))
 ```
 
-### Reward model loss (Bradley-Terry NLL on preference pairs)
+Prompt tokens remain visible as context. Removing their loss is different from removing their attention. For packed independent conversations, masking the loss alone also does not prevent one conversation from attending to another: specify appropriate attention boundaries or deliberately accept that training setup. In multi-turn training, decide whether all assistant turns or only the last one are supervised. Chat templates and special tokens are part of the data contract.
+
+SFT can generalize beyond exact training examples; it is not limited to memorizing demonstrated responses. Its limitation is the **supervision provided**, rather than an inability to generalize: a standard positive-demonstration loss does not explicitly compare rejected alternatives. A carefully selected small dataset can be effective, but no universal rule says a particular small count beats any larger dataset.
+
+**Say it aloud.** “SFT is next-token likelihood on demonstrations. I would verify target shifting, assistant-only loss masks, padding, stop tokens, and chat formatting before tuning the optimizer. Prompt tokens still provide context. Good demonstrations can generalize, but ordinary SFT does not directly learn which of two plausible answers users prefer.”
+
+
+
+<a id="3-stage-2-the-bradley-terry-preference-model"></a>
+
+## Reward modeling: learn a probability of preference
+
+**The problem.** A reviewer often finds it easier to choose between two responses than to assign an absolute quality score. A reward model converts those comparisons into a scalar scoring rule.
+
+For a chosen answer $y_w$ and rejected answer $y_l$ to the same prompt, the Bradley–Terry model assumes
+
+$$
+P(y_w\succ y_l\mid x)
+=\sigma\big(r_\phi(x,y_w)-r_\phi(x,y_l)\big),
+\qquad \sigma(u)=\frac{1}{1+e^{-u}}.
+$$
+
+The model $r_\phi$ produces scores; the sigmoid turns their difference into a preference probability. Maximum likelihood minimizes
+
+$$
+\mathcal L_{\mathrm{RM}}
+=-\mathbb E_{(x,y_w,y_l)}\log\sigma(r_\phi(x,y_w)-r_\phi(x,y_l)).
+$$
+
+**With numbers.** Scores 2 and 1 give a gap of 1, a predicted preference probability near 0.731, and loss near 0.313. Scores 102 and 101 give exactly the same probability. Adding a prompt-dependent constant to every answer's reward changes no comparisons. Multiplying both scores by 10 does change the sigmoid probability: **offset ambiguity is not scale invariance** when the sigmoid temperature is fixed. Reward scaling therefore affects the later tradeoff with KL regularization.
+
+At a tied initialization, the gap is zero and loss is $\log2$. The loss derivative with respect to the gap is $-\sigma(-\text{gap})=-0.5$: gradient descent raises the winner relative to the loser. If the data are perfectly separable, the logistic objective alone may keep increasing gaps; regularization and validation matter.
+
+### Runnable preference-loss check
+
+This two-score toy exposes the Bradley–Terry gradient. In a reward network, the scalar scores would be outputs of the shared network on the chosen and rejected answers.
 
 ```python
-def rm_loss(r_chosen, r_rejected):
-    """r_chosen, r_rejected: [B] scalar rewards from the RM."""
-    return -F.logsigmoid(r_chosen - r_rejected).mean()
+import math
+import torch
+import torch.nn.functional as F
+
+scores = torch.nn.Parameter(torch.tensor([0.0, 0.0]))
+optimizer = torch.optim.SGD([scores], lr=0.1)
+loss = -F.logsigmoid(scores[0] - scores[1])
+assert abs(loss.item() - math.log(2)) < 1e-6
+optimizer.zero_grad()
+loss.backward()
+assert torch.allclose(scores.grad, torch.tensor([-0.5, 0.5]))
+optimizer.step()
+assert scores[0] > scores[1]
+print("Winner/rejected scores:", scores.detach().tolist())
 ```
 
-### DPO loss
+A scalar score assumes a consistent ordering for a fixed prompt. Human populations can contain legitimate disagreements, and preference cycles or contextual effects can violate this simplification. Retain reviewer and task metadata, split related prompts together, and evaluate on held-out comparisons. Pairwise accuracy is useful but insufficient: inspect calibration, length/style shortcuts, language slices, and behavior on actual policy-generated answers.
+
+**Say it aloud.** “A preference reward model is logistic classification on score differences. I trust its ability to predict comparisons only where we validate it; its absolute zero is arbitrary. I would watch for shortcuts and for the policy moving into regions the reward model never saw.” The demonstration-to-comparison-to-policy pipeline has an influential implementation in [InstructGPT](https://arxiv.org/abs/2203.02155).
+
+
+
+## Rollouts: what the training system actually collects
+
+### “What exactly is a rollout?”
+
+A **rollout is one recorded attempt by a policy to perform a task through interaction**. It starts from an initial context, records the actions the model takes and the observations it receives, and ends with an explicit reason. Rewards describe how that attempt did under a specified scoring rule. In ordinary one-turn language-model RL, a rollout can be one sampled answer to one prompt. In an agent, it can include several model turns, tool calls, tool responses, and a final answer. It is more than the final text.
+
+A policy maps the information available so far to a distribution over the next action. For an autoregressive model, the action is usually the next token. A complete tool call is a higher-level action composed of several such tokens. The **environment** executes the tool operation and returns an observation. The model did not choose those returned observation tokens.
+
+The formal trajectory is often written
+
+$$
+\tau=(s_0,a_0,r_0,s_1,a_1,r_1,\ldots,s_T),
+$$
+
+where $s_t$ is the information used to choose action $a_t$, and $r_t$ is the reward after that action. In an agent, the real environment may have hidden state; the model conditions on its visible conversation/history, not an omniscient state description. Tool outputs become part of that history. Many tasks supply only a final outcome reward, leaving intermediate rewards zero.
+
+**Answer aloud:** “A rollout is a sampled task attempt, not a gradient update. We store the prompt, generated actions, observations, rewards and ending reason, along with token masks and the policy version that generated it. We then score it, construct advantages, and use the appropriate objective to update the learner. One prompt can produce several rollouts, and one rollout can contain multiple tool turns.”
+
+### Follow one attempt from start to finish
+
+Suppose the task is: “What is the remaining budget after spending 37 from 100?”
+
+| Step | Content | Who produced it? | Ordinary policy-gradient action mask |
+|---|---|---|---|
+| Initial context | User question and calculator tool specification | Dataset/runner | 0 |
+| Tool request | `calculator({"expression":"100-37"})` | Policy | 1 on sampled tool-call tokens |
+| Observation | `{"result":63}` | Tool/environment | 0 |
+| Final answer | `The remaining budget is 63.` | Policy | 1 on sampled answer tokens |
+| Scoring | Correctness 1, forbidden-action violation 0 | Trusted verifier | Separate reward metadata |
+
+The full conversation remains input context, including the tool result. The **action/response mask** marks only sampled policy actions for the RL action loss; it does not remove observations from attention. A separate **attention mask** distinguishes usable context from padding. Different training objectives can intentionally use other masks; name which loss a mask controls.
+
+A serializer may insert role delimiters automatically. Do not assume every assistant-looking token was sampled. Mark a delimiter or end token as an action only when it was actually generated under the recorded behavior distribution and belongs to the objective. Store rendered token IDs and tokenizer/chat-template versions: retokenizing a reconstructed string can change boundaries or special tokens.
+
+**Toy chain:** Tool text accidentally receives action-mask 1 → inspect token IDs beside roles and mask values → exclude environment-supplied tokens from the RL action loss → verify that perturbing their stored action-logprob placeholders cannot change that loss, while the tool content still influences later action probabilities.
+
+### What belongs in a rollout record?
+
+Keep task, rollout and attempt IDs; prompt/source IDs; token IDs and attention/action masks; turn boundaries; tool arguments and observations; per-action behavior log probabilities; sampler policy version; sampling settings; reward components and scorer version; ending reason; lengths; and execution status. Store reference-policy log probabilities separately when needed. PPO-style systems may also store old value predictions for advantage estimation.
+
+The **behavior policy** generated this sample. The **current policy** is being optimized now. The **reference policy** is a separately identified anchor, often frozen, used by a KL regularizer. The behavior policy changes as sampling versions advance; the reference need not. Replacing old behavior probabilities with reference probabilities changes the importance ratio into a different quantity.
+
+Rewards are numerical feedback, not automatically ground truth. An executable test can have coverage gaps; a learned reward model can prefer superficial features. Keep the component scores so “correctness improved” can be distinguished from “format reward increased.” Preserve an invalid scorer response as an execution error rather than inventing a reward of zero.
+
+### Executable fixture: inspect the action mask
+
+This standard-library example uses **handmade illustrative token IDs and log probabilities**, not a real tokenizer or model. Two context tokens precede a three-token tool action; two tool-observation tokens precede a three-token final action, including its sampled end token. It validates alignment and summarizes only the six policy-action tokens.
 
 ```python
-def dpo_loss(logp_chosen, logp_rejected,
-             logp_chosen_ref, logp_rejected_ref, beta=0.1):
-    """
-    logp_*: [B] sum of per-token log-probs of the chosen/rejected response under
-            policy / reference. (Sum over response tokens only — prompt masked.)
-    """
-    pi_logratio  = logp_chosen      - logp_rejected
-    ref_logratio = logp_chosen_ref  - logp_rejected_ref
-    logits = beta * (pi_logratio - ref_logratio)              # implicit reward gap
-    return -F.logsigmoid(logits).mean()
+from dataclasses import dataclass
+from math import exp, isfinite
+from typing import Optional
+
+
+@dataclass(frozen=True)
+class Rollout:
+    task_id: str
+    policy_version: str
+    tokenizer_version: str
+    token_ids: tuple[int, ...]
+    action_mask: tuple[bool, ...]
+    behavior_logprobs: tuple[Optional[float], ...]
+    reward: float
+    end_reason: str
+
+    def validate(self):
+        assert len(self.token_ids) == len(self.action_mask)
+        assert len(self.token_ids) == len(self.behavior_logprobs)
+        assert any(self.action_mask)
+        for active, logprob in zip(self.action_mask, self.behavior_logprobs):
+            if active:
+                assert logprob is not None and isfinite(logprob) and logprob <= 0
+            else:
+                assert logprob is None
+        assert isfinite(self.reward)
+
+
+sample = Rollout(
+    task_id="budget-001",
+    policy_version="sampler-v17",
+    tokenizer_version="toy-tokenizer-v1",
+    token_ids=(101, 102, 11, 12, 13, 201, 202, 21, 22, 2),
+    action_mask=(False, False, True, True, True, False, False, True, True, True),
+    behavior_logprobs=(None, None, -0.3, -0.4, -0.2, None, None, -0.2, -0.1, -0.1),
+    reward=1.0,
+    end_reason="task_complete",
+)
+sample.validate()
+selected = [p for p in sample.behavior_logprobs if p is not None]
+print("Action tokens:", len(selected))
+print("Behavior action log-probability sum:", round(sum(selected), 3))
+
+# For one action only: current log p = -0.25, behavior log p = -0.30.
+print("One-token importance ratio:", round(exp(-0.25 - (-0.30)), 4))
 ```
 
-The whole DPO algorithm fits in 4 lines once you have log-probs.
+Expected output is 6 action tokens, a log-probability sum of −1.3, and ratio 1.0513. The sum is over action conditionals **given the recorded observations**; it is not a claim to include the environment's transition probability. In model code, logits at position $t-1$ score token $t$; shift targets and masks consistently. Recompute current/reference probabilities by teacher-forcing the exact recorded sequence, with the training configuration's defined probability convention.
 
-### IPO loss (bounded variant)
+
+
+<a id="11-reward-model-design-subtleties"></a>
+
+## Designing rewards: specify the job before choosing the number
+
+**Interview question: “How would you design the reward for a math or coding task?”**
+
+> “I would first define success, the output contract and the resource budget. Then I would implement a trusted verifier, keep task failure separate from verifier infrastructure failure, and test the verifier with both correct and adversarially wrong outputs. I would start with correctness as the main reward. Any format, process or efficiency shaping must have a clear purpose and must not let an incorrect solution outscore a correct one. Finally I would evaluate on independent problems and tests, because optimizing the training verifier is not the same as solving the real task.”
+
+**Remember: spec → verify → score → attack → audit.** A reward is the scalar optimized during training. A verifier is the procedure producing evidence for that score. A metric measures behavior, and a release gate decides whether that behavior is acceptable. They can share signals without being interchangeable.
+
+### Specify the contract
+
+For math, specify whether success requires an exact rational value, a floating-point approximation, a symbolic expression, units, or a proof. For code, specify the function signature or input/output protocol, permitted libraries, time and memory limits, and behavior on edge cases. If the task says “return any valid solution,” checking only one reference string is wrong.
+
+Separate at least three outcomes:
+
+| Outcome | Example | What the learner receives |
+|---|---|---|
+| Validly evaluated success | Correct answer; all required tests pass | A task reward, often 1. |
+| Validly evaluated failure | Wrong answer, syntax error, forbidden action, or exceeding the declared candidate budget | A defined task reward, often 0, plus diagnostic flags. |
+| Invalid measurement | Grader worker crashes, corrupted reference, unavailable grading infrastructure | No fabricated correctness label. Mark unavailable, recover/regrade under the protocol, and track missing coverage. |
+
+A transient verifier outage is not evidence that the answer is wrong. Silently dropping unavailable grades is also dangerous: if long answers are more likely to time out, the accepted sample is biased. Preserve the records, retry within a budget, and define whether an incomplete group is regenerated or excluded before inspecting the model comparison.
+
+### Correctness, formatting and cost are different signals
+
+A simple starting reward is $R=\mathbb{1}[\text{valid output and correct task outcome}]$. For a task where efficiency is genuinely part of the objective, one bounded design is:
+
+$$
+R(y)=g(y)c(y)\left[1-\lambda\min\left(\frac{\ell(y)}{L},1\right)\right],\qquad 0\leq\lambda<1.
+$$
+
+Here $g$ is output-contract validity, $c$ is correctness, $\ell$ is generated length, and $L$ is a declared length scale. At $\lambda=0.05$, a correct answer earns between 0.95 and 1; an incorrect answer earns 0. This is a **gated shaping term**: brevity matters only after correctness. It still changes preferences among correct answers and must be validated; shortening mathematical working may reduce reliability on harder questions. Use no efficiency term unless that tradeoff is intended.
+
+**Toy failure:** award 0.4 for format, 0.4 for plausible reasoning and 0.2 for the final answer. A beautifully formatted wrong solution earns 0.8 while an unformatted correct answer earns 0.2. The policy is rewarded for the wrong tradeoff. First decide whether the format is truly required; then gate or bound auxiliary terms, inspect component rewards separately, and verify rankings on counterexamples. There is no universal weight vector that makes an underspecified reward correct.
+
+### A deeper shaping follow-up: can shaping preserve the original task?
+
+**Potential-based reward shaping** adds $F(s_t,s_{t+1})=\gamma\Phi(s_{t+1})-\Phi(s_t)$ for a state potential $\Phi$. Its discounted sum telescopes. For episodic MDP tasks with terminal potential zero, the shaped return differs only by $-\Phi(s_0)$, a constant for a fixed starting state; for infinite discounted tasks, bounded $\Phi$ and $\gamma<1$ make the boundary term vanish. Under these conditions it preserves optimal policies. This is a more specific claim than “dense rewards help.” [Original result](https://people.eecs.berkeley.edu/~pabbeel/cs287-fa09/readings/NgHaradaRussell-shaping-ICML1999.pdf).
+
+**Toy example:** with $\gamma=1$, initial potential 0, an intermediate potential 0.5 and terminal potential 0, the shaping rewards are +0.5 then −0.5. They give earlier feedback but add zero to the episode's total reward. Arbitrarily awarding +0.5 per reasoning step would instead reward generating extra steps. General PRM scores and length penalties do not automatically have this invariance property, and finite neural optimization or group normalization still needs separate analysis.
+
+A learned reward model can capture qualities without an exact programmatic verifier, but inherits annotation and distribution errors. A rule-based verifier removes one source of learned approximation; it does **not** eliminate specification errors, weak tests, leaked answers or reward tampering. The [reward-tampering study](https://www.anthropic.com/research/reward-tampering) gives a concrete reason to protect the grader itself.
+
+## Worked math reward: exact answers without executing model text
+
+**Task A:** “Solve $3x+2=11$; give the final value in `<answer>...</answer>`.” The expected value is 3. **Task B:** “Compute $1/2+1/6$ exactly.” The expected value is $2/3$.
+
+The tag is a deliberately simple teaching contract, not a universal requirement for reasoning models. A final answer of `2/3` and `4/6` should both pass Task B. Searching for the substring `3` would incorrectly reward `13`, a copied question, or a statement that 3 is wrong.
+
+### Runnable exact-rational verifier
+
+This example accepts a single final answer field containing a bounded integer, decimal or fraction. It parses numbers with `Fraction`; it never uses `eval` or executes candidate text. The trusted answer comes from the task dataset, not from the model. Each Python block in this page is self-contained unless explicitly described as pseudocode; PyTorch blocks require PyTorch.
 
 ```python
-def ipo_loss(logp_chosen, logp_rejected,
-             logp_chosen_ref, logp_rejected_ref, tau=0.1):
-    h = (logp_chosen - logp_chosen_ref) - (logp_rejected - logp_rejected_ref)
-    return ((h - 1.0 / (2 * tau)) ** 2).mean()    # squared loss → bounded
+import re
+from fractions import Fraction
+
+# Small bounded numeric language: integers, decimals, or integer fractions.
+NUMBER = r"[+-]?(?:\d+/\d+|\d+(?:\.\d+)?|\.\d+)"
+FINAL = re.compile(r"<answer>\s*(.*?)\s*</answer>\s*\Z", re.DOTALL)
+
+
+def math_reward(text, expected):
+    if len(text) > 4096:
+        return {"reward": 0.0, "reason": "output_too_long"}
+    if text.count("<answer>") != 1 or text.count("</answer>") != 1:
+        return {"reward": 0.0, "reason": "need_one_final_field"}
+    match = FINAL.search(text)
+    if match is None:
+        return {"reward": 0.0, "reason": "missing_or_nonfinal_answer"}
+    value_text = match.group(1).strip()
+    if len(value_text) > 64 or re.fullmatch(NUMBER, value_text) is None:
+        return {"reward": 0.0, "reason": "invalid_numeric_answer"}
+    try:
+        predicted = Fraction(value_text)
+    except (ValueError, ZeroDivisionError):
+        return {"reward": 0.0, "reason": "invalid_fraction"}
+    # A bad trusted reference should raise, so the harness can flag infra/data error.
+    gold = Fraction(expected)
+    correct = predicted == gold
+    return {"reward": float(correct), "reason": "correct" if correct else "wrong"}
+
+
+examples = [
+    ("Subtract 2, divide by 3. <answer>3</answer>", "3", 1.0),
+    ("<answer>4/6</answer>", "2/3", 1.0),
+    ("<answer>13</answer>", "3", 0.0),
+    ("<answer>0.6667</answer>", "2/3", 0.0),  # Exact task, not approximate.
+    ("<answer>1/0</answer>", "3", 0.0),
+    ("<answer>3</answer><answer>4</answer>", "3", 0.0),
+    ("<answer>float('nan')</answer>", "3", 0.0),
+]
+for answer, gold, expected_reward in examples:
+    result = math_reward(answer, gold)
+    assert result["reward"] == expected_reward
+    print(result)
 ```
 
-### SimPO loss (length-normalized, no reference)
+**Follow the cause:** raw exact text matching rejects `4/6` → canonical rational parsing identifies it as $2/3$ → equivalent values receive the same reward. In contrast, `0.6667` is deliberately rejected because this task requests an exact answer. Changing that decision requires changing the task contract, not quietly relaxing it after seeing low rewards.
+
+### Floating-point, symbolic and proof tasks
+
+For a numerical approximation, define a tolerance based on the task's required precision. One explicit rule is
+
+$$
+|\hat a-a|\leq\epsilon_{\mathrm{abs}}+\epsilon_{\mathrm{rel}}|a|.
+$$
+
+With $a=100$, $\epsilon_{\mathrm{abs}}=0.01$ and $\epsilon_{\mathrm{rel}}=0.001$, the tolerance is 0.11. Thus 100.05 passes and 100.2 fails. Reject non-finite values first. Units require dimension checks and declared conversions: `100 cm` may equal `1 m`; `100 m` does not.
+
+For symbolic tasks, equality depends on assumptions and domain. The expressions $x/x$ and 1 differ at $x=0$ if the domain includes zero. Use a restricted parser and a resource-limited trusted symbolic checker with recorded assumptions; never pass arbitrary model output to a general-purpose evaluator. Random numerical substitutions are useful diagnostics but do not prove symbolic identity.
+
+For proof tasks, a correct final number does not verify the proof. A formal proof checker can verify a statement under its formal specification; if the formalized statement is wrong or too weak, that remains a specification failure. For natural-language solutions, process labels or expert review provide additional evidence without certifying perfect reasoning.
+
+### Outcome versus process rewards
+
+An **outcome reward model/verifier (ORM)** scores the completed response. A **process reward model (PRM)** scores intermediate steps or transitions. A final outcome is cheap but sparse: every token shares the same eventual success signal. Step supervision offers more local feedback but requires reliable step definitions and labels, and a locally plausible step can still lead to an unproductive path.
+
+**Toy example:** a solution makes two canceling arithmetic errors and ends at 3. A final-answer verifier passes it; a reliable step checker flags the first bad transformation. That explains why process supervision may help. It does not imply that an LLM marking steps “correct” gives a proof, nor that dense process rewards always improve training. [Let's Verify Step by Step](https://arxiv.org/abs/2305.20050) compares these approaches in a particular math setting; its results should not be treated as a universal guarantee.
+
+**Interview answer:** “For exact math I would begin with a canonicalized final-answer verifier. For approximate or symbolic tasks I would make tolerance, units and assumptions explicit. If reasoning validity matters, I need process supervision or a proof checker as well. I would attack the parser with multiple answers, invalid values and equivalent expressions, then check performance on independent problems.”
+
+## Worked coding reward: passing tests under a fixed contract
+
+**Task:** implement `first_unique(text: str) -> int`, returning the index of the first character appearing exactly once, or −1 if none exists. The task is case-sensitive and indexes Python Unicode characters. This is not a byte-offset problem; a different indexing convention would need a different specification.
+
+A useful training reward is binary: 1 if all required tests and constraints pass, else 0. Keep pass fraction, compile errors, runtime, memory and policy violations as diagnostics. Partial credit can improve early signal, but it also incentivizes the easiest tests; if used, specify category weights and evaluate full correctness independently.
+
+### Runnable demonstration using trusted handwritten functions
+
+The following functions are written here and trusted. The demo deliberately uses ordinary function calls to show scoring. **It is not a sandbox: do not substitute arbitrary generated code into this host-process runner.** In a real system, untrusted code runs in an isolated worker and a trusted grader outside its control supplies the result records.
 
 ```python
-def simpo_loss(logp_chosen, logp_rejected, len_c, len_r, beta=2.0, gamma=1.0):
-    """logp_*: sum of log-probs; len_*: response lengths."""
-    margin = beta * (logp_chosen / len_c - logp_rejected / len_r) - gamma
-    return -F.logsigmoid(margin).mean()
+from collections import Counter
+
+
+def first_unique_good(text):
+    counts = Counter(text)
+    return next((i for i, char in enumerate(text) if counts[char] == 1), -1)
+
+
+def first_unique_bad(text):
+    return 0  # Passes a few examples without solving the problem.
+
+
+TESTS = [
+    ("leetcode", 0), ("loveleetcode", 2), ("aabb", -1), ("", -1),
+    ("a", 0), ("aA", 0), ("abac", 1), ("😀a😀", 1),
+]
+
+
+def trusted_toy_grade(function):
+    results = []
+    for text, expected in TESTS:
+        try:
+            actual = function(text)
+            results.append(type(actual) is int and actual == expected)
+        except Exception:  # Candidate failure in this trusted demonstration.
+            results.append(False)
+    return {
+        "reward": float(all(results)),
+        "passed": sum(results),
+        "total": len(results),
+        "pass_fraction": sum(results) / len(results),
+    }
+
+
+print("Correct:", trusted_toy_grade(first_unique_good))
+print("Hardcoded:", trusted_toy_grade(first_unique_bad))
+assert trusted_toy_grade(first_unique_good)["reward"] == 1.0
+assert trusted_toy_grade(first_unique_bad)["passed"] == 3
+assert trusted_toy_grade(first_unique_bad)["reward"] == 0.0
 ```
 
-### KTO loss (unpaired thumbs-up/down)
+The hardcoded function passes 3 of 8 toy tests but receives reward 0. Merely checking that a program compiles would reward both implementations. More tests do not automatically mean a better reward: eight copies of the same easy test add little coverage.
+
+### Build stronger tests and protect their results
+
+**Coverage:** normal inputs, empty/no-solution cases, repeated values, Unicode behavior, type contracts and complexity stress tests. Use independently checked references. A bug shared by candidate and reference can make a wrong solution pass.
+
+**Property-based testing:** generate many permitted inputs and check a property or independent oracle. For this task, a bijective renaming of characters preserves the answer index. That is a **metamorphic relation**: transform the input without changing the relevant answer. It catches hardcoded words; it does not prove general correctness.
+
+**Held-out tests:** keep final evaluation problem families and tests out of training reward iteration. Training tests supply optimization feedback and therefore are not independent evidence of generalization. Deduplicate by underlying problem and repository/template as appropriate, not only by exact text.
+
+**Execution boundary:** run generated programs, installations and tests with limited memory, CPU, process count, filesystem authority and wall time. Protect hidden tests and grader state from modification; do not trust a candidate printing `all tests passed` or returning its own score JSON. Capture results through a trusted channel and validate record schemas. No production credentials or unrestricted network unless required and tightly brokered.
+
+**Timeout semantics:** exceeding the documented candidate time budget is a task outcome. A grading node crash is an infrastructure outcome. A checker bug should stop/regrade affected work, not generate a zero that teaches the policy to avoid a correct algorithm.
+
+**Toy reward hack:** the public tests only use `leetcode`; `return 0` wins → add diverse hidden and generated cases, enforce trusted grading and test for artifact access → measure generalization on separate tasks. If reward rises while independent pass rate does not, inspect the verifier before spending more GPUs.
+
+**Interview answer:** “I would define the code interface and resource budget, run diverse tests in a sandbox, and start with all-tests-pass reward plus detailed diagnostics. I would prevent the submission from editing the grader or reading hidden answers. Candidate runtime failures get defined task outcomes; infrastructure failures remain unavailable measurements. I would validate reward quality with mutations, valid alternative programs and a held-out test distribution.”
+
+<a id="tiny-loop"></a>
+
+## A complete tiny rollout → reward → update loop
+
+This example makes the learning mechanism visible without downloading a language model. It is a **four-action bandit**, not a transformer: each action chooses one complete candidate answer to $3x+2=11$. The labels below are the task verifier's precomputed outcomes. For a language model, replace each action log-probability with the sum of response-token log-probabilities; multi-step environments also need their trajectory and credit-assignment handling.
 
 ```python
-def kto_loss(logp, logp_ref, label, beta=0.1, lam_pos=1.0, lam_neg=1.0):
-    """
-    logp, logp_ref: [B] sequence log-probs under policy / reference.
-    label: [B] in {+1, -1} for desirable / undesirable.
-    Asymmetric: penalize undesirable harder than reward desirable (Kahneman-Tversky).
-    """
-    z = beta * (logp - logp_ref)                  # implicit reward
-    KL = (logp - logp_ref).mean().detach()        # batch KL anchor
-    pos = lam_pos * (1 - torch.sigmoid(z - KL))   # for +1 examples
-    neg = lam_neg * (1 - torch.sigmoid(KL - z))   # for -1 examples
-    return torch.where(label > 0, pos, neg).mean()
+import torch
+from torch.distributions import Categorical
+
+torch.manual_seed(7)
+answers = ["2", "3", "4", "I cannot determine it"]
+verified_rewards = torch.tensor([0.0, 1.0, 0.0, 0.0])
+logits = torch.nn.Parameter(torch.zeros(len(answers)))
+optimizer = torch.optim.Adam([logits], lr=0.08)
+initial = logits.softmax(dim=0)[1].item()
+
+for step in range(80):
+    policy = Categorical(logits=logits)
+    actions = policy.sample((64,))               # Rollouts from the current policy.
+    rewards = verified_rewards[actions]          # Non-differentiable task feedback.
+    baseline = (rewards.sum() - rewards) / 63    # Leave-one-out baseline.
+    advantages = (rewards - baseline).detach()
+    loss = -(policy.log_prob(actions) * advantages).mean()
+    optimizer.zero_grad()
+    loss.backward()
+    optimizer.step()
+
+final = logits.softmax(dim=0)[1].item()
+print(f"Probability of answer 3: {initial:.3f} -> {final:.3f}")
+assert final > initial
 ```
 
-### PPO clipped surrogate (RLHF inner loop)
+**Explain the signs:** in a mixed correct/incorrect batch, correct samples have positive advantage and gradient descent encourages their log-probability; wrong samples below the baseline are discouraged. If all sampled rewards agree, this task-advantage term is zero. The verifier does not need gradients. The policy's log-probability does.
+
+This toy deliberately has no reference KL, critic, distributed sampler or real tokenization. It teaches one mechanism. Adding them changes the objective and implementation; it does not turn four answer choices into an LLM. If you can explain which tensors are sampled, scored, detached and differentiated here, you can connect the larger PPO/GRPO code to actual learning rather than reciting names.
+
+
+<a id="4-rlhf-full-pipeline-math"></a>
+
+## Policy gradients: why reward, return, and advantage are different
+
+For a generated trajectory, state $s_t$ is the prompt and previous tokens; action $a_t$ is the next token. A per-step reward $r_t$ can include a task reward and shaping terms. The return from step $t$ is future discounted reward,
+
+$$
+G_t=\sum_{k=t}^{T-1}\gamma^{k-t}r_k,
+$$
+
+where $\gamma$ is a discount factor, often 1 in finite-response language-model setups. The likelihood-ratio identity yields a policy-gradient estimator proportional to
+
+$$
+\sum_t\gamma^t\nabla_\theta\log\pi_\theta(a_t\mid s_t)G_t.
+$$
+
+The outer $\gamma^t$ accounts for the discounted start-state objective; it disappears when $\gamma=1$. A reward is an observed signal; a return adds future signals; an advantage compares that return with what was expected from the state. Subtracting an action-independent baseline leaves the expected on-policy gradient unchanged under the usual conditions, while potentially reducing variance:
+
+$$
+A_t\approx G_t-V(s_t).
+$$
+
+**With numbers.** Two equally successful completions both receive terminal reward 1. One came from an easy state with expected return 0.9, giving advantage 0.1. The other came from a hard state with expected return 0.2, giving advantage 0.8. Both were successes, but the second was more surprising relative to its baseline. Negative advantage means worse than expected, not necessarily an objectively bad answer.
+
+For reference-regularized language-model RL, a sampled token reward might be
+
+$$
+r_t^{\mathrm{shaped}}
+=r_t^{\mathrm{task}}-\beta\left[\log\pi_{\mathrm{old}}(a_t\mid s_t)
+-\log\pi_{\mathrm{ref}}(a_t\mid s_t)\right].
+$$
+
+Here `old` identifies the policy used to collect this rollout. This is a rollout-time estimator, not a claim that its frozen value remains the current policy's exact KL through many updates. Implementations can instead use explicit KL loss terms or other estimators; specify which one. Detach fixed rollout targets and advantages during the actor update rather than accidentally differentiating through the critic target construction.
+
+**Say it aloud.** “Policy gradients increase log-probability in proportion to better-than-expected outcomes. The reward is the signal, the return includes the future, and the advantage removes a state baseline. That baseline helps variance; it does not make sparse credit assignment disappear.”
+
+
+
+## PPO: clipping removes incentives; it does not enforce a hard probability bound
+
+[PPO](https://arxiv.org/abs/1707.06347) reuses a recent batch of rollouts for several optimization minibatches. Let $\pi_{\mathrm{old}}$ be the frozen behavior policy that collected the batch, and define
+
+$$
+\rho_t(\theta)=\exp\left(\log\pi_\theta(a_t\mid s_t)-\log\pi_{\mathrm{old}}(a_t\mid s_t)\right).
+$$
+
+Its clipped surrogate to maximize is
+
+$$
+L_{\mathrm{clip}}=\mathbb E_t\left[\min\left(
+\rho_t\hat A_t,\operatorname{clip}(\rho_t,1-\epsilon,1+\epsilon)\hat A_t
+\right)\right].
+$$
+
+The reference policy and old policy have distinct jobs. The reference anchors longer-term behavior; the old policy defines how far the current update has moved from the batch's sampling distribution. At the beginning of an iteration current equals old, but both may already differ substantially from reference.
+
+**With numbers.** With $\epsilon=0.2$, positive advantage 2 and ratio 1.5, the surrogate is $\min(3,2.4)=2.4$: no additional reward for increasing this sampled token further. With advantage $-2$ and ratio 1.5, it is $\min(-3,-2.4)=-3$: the harmful increase is still penalized. In the other direction, negative advantage and ratio 0.5 gives $\min(-1,-1.6)=-1.6$, removing the incentive to keep decreasing an already sufficiently discouraged action.
 
 ```python
-def ppo_loss(logp_new, logp_old, advantages, eps=0.2):
-    """
-    logp_new, logp_old: [B, L] per-token log-probs from new / old policy.
-    advantages: [B, L] from GAE on (reward - beta * KL_per_token).
-    """
-    ratio = torch.exp(logp_new - logp_old)
-    surr1 = ratio * advantages
-    surr2 = torch.clamp(ratio, 1 - eps, 1 + eps) * advantages
-    return -torch.min(surr1, surr2).mean()         # negate for ascent
+import torch
+
+ratio = torch.tensor([1.5, 1.5, 0.5], requires_grad=True)
+advantage = torch.tensor([2.0, -2.0, -2.0])
+surrogate = torch.minimum(ratio * advantage, ratio.clamp(0.8, 1.2) * advantage)
+assert torch.allclose(surrogate, torch.tensor([2.4, -3.0, -1.6]))
+loss = -surrogate.mean()
+loss.backward()
+assert ratio.grad[0].item() == 0
+assert ratio.grad[1].item() > 0
+assert ratio.grad[2].item() == 0
+print("PPO surrogate:", surrogate.detach().tolist())
 ```
 
-For the full RLHF inner loop you also need: token-level reward = $r(x,y)$ at end-of-sequence + $-\beta \log(\pi_\theta/\pi_{\mathrm{ref}})$ per token, then GAE.
+These are objective plateaus, not a projection of the new policy into a guaranteed interval. Shared parameters, other sampled actions, entropy or value losses, and optimizer momentum can move ratios beyond the clip range. Monitor actual KL to the old and reference policies, clipping fraction, entropy, reward, and gradient behavior; some recipes stop an epoch early on excessive KL.
 
-### GRPO loss (DeepSeekMath, R1)
+### The full actor–critic training loss
+
+The clipped surrogate is only the actor's task term. A common combined minimization objective is
+
+$$
+\mathcal L=-L_{\mathrm{clip}}
++c_V\,\mathbb E\!\left[\tfrac12(V_\psi(s_t)-\hat G_t)^2\right]
+-c_H\,\mathbb E[H(\pi_\theta(\cdot\mid s_t))],
+$$
+
+where $\hat G_t$ is a detached return/value target, $c_V$ weights critic fitting, and $c_H$ weights entropy. The token entropy is $H(p)=-\sum_vp_v\log p_v$; its negative sign in the minimized loss encourages exploration. Compute each mean over the intended valid positions, and state whether critic and actor share a backbone. This is one common form; some implementations add value clipping or use different reductions.
+
+If a reference-KL penalty is already included in the rollout's shaped rewards, do not silently add a second full penalty to the loss as though nothing changed. An explicit KL loss is another design choice. **Gradient-norm clipping** caps the size of a gradient vector, for example through `torch.nn.utils.clip_grad_norm_`; it is different from PPO's probability-ratio surrogate clipping. Log which one you mean when diagnosing “clipping.”
+
+PPO generally needs periodic fresh rollouts, not a new rollout for every gradient minibatch. Too much reuse makes the data stale and increases distribution mismatch. Also, “four models” describes logical roles—actor, reference, reward scorer, critic—not a requirement for four full identical copies in GPU memory. A critic can share a backbone, a reference can use frozen adapters or precomputed eligible scores, and components can be sharded or offloaded. Sharing also couples optimization and must be evaluated.
+
+**Say it aloud.** “PPO compares current probabilities with the behavior policy that generated the batch. Clipping stops rewarding changes in the already helpful direction past a threshold, but it does not impose a hard trust-region constraint. The frozen reference is a separate anchor.”
+
+
+
+## GAE: bootstrap at cutoffs without carrying credit into another episode
+
+A critic estimates expected future return $V(s_t)$. The one-step temporal-difference residual is
+
+$$
+\delta_t=r_t+\gamma b_tV(s_{t+1})-V(s_t),
+$$
+
+and generalized advantage estimation combines residuals backward:
+
+$$
+\hat A_t=\delta_t+\gamma\lambda c_t\hat A_{t+1}.
+$$
+
+The parameter $\lambda$ controls how much future residual information is used. Lower values rely more on the learned value estimate; larger values pass more sampled reward information backward. GAE addresses a bias–variance tradeoff, not perfect causal attribution. The original method is developed in the [GAE paper](https://arxiv.org/abs/1506.02438).
+
+Two masks make the implementation understandable. The **bootstrap mask** $b_t$ is zero at a genuine terminal transition; no future value remains. It is one at an artificial rollout cutoff if the underlying task continues. The **trace mask** $c_t$ is zero when the next array entry belongs to another episode or when this stored segment ends; otherwise it is one. A time-limit cutoff can therefore bootstrap from the final pre-reset observation while stopping the trace from entering the reset episode.
 
 ```python
-def grpo_loss(logp_new, logp_old, rewards, eps=0.2, beta_kl=0.04, logp_ref=None):
-    """
-    logp_new, logp_old: [B, K, L] — K rollouts per prompt.
-    rewards:            [B, K]    — scalar reward per rollout (e.g., 1 if math correct).
-    logp_ref:           [B, K, L] — reference log-probs for KL anchor (optional).
-    """
-    # 1. Group-relative advantage (per-prompt z-score, then broadcast over tokens)
-    mu    = rewards.mean(dim=1, keepdim=True)
-    sigma = rewards.std(dim=1, keepdim=True) + 1e-8
-    A     = ((rewards - mu) / sigma).unsqueeze(-1)            # [B, K, 1]
+import torch
 
-    # 2. PPO clip
-    ratio = torch.exp(logp_new - logp_old)                    # [B, K, L]
-    surr1 = ratio * A
-    surr2 = torch.clamp(ratio, 1 - eps, 1 + eps) * A
-    pg    = -torch.min(surr1, surr2).mean()
+@torch.no_grad()
+def gae(rewards, values, next_values, terminated, segment_end, gamma=1.0, lam=1.0):
+    """One flattened stream; mark every episode/segment boundary explicitly."""
+    advantages = torch.zeros_like(rewards)
+    carry = torch.zeros((), dtype=rewards.dtype, device=rewards.device)
+    for t in range(len(rewards) - 1, -1, -1):
+        bootstrap = (~terminated[t]).to(rewards.dtype)
+        continue_trace = (~(terminated[t] | segment_end[t])).to(rewards.dtype)
+        delta = rewards[t] + gamma * bootstrap * next_values[t] - values[t]
+        carry = delta + gamma * lam * continue_trace * carry
+        advantages[t] = carry
+    return advantages, advantages + values
 
-    # 3. KL anchor (token-level, to reference)
-    if logp_ref is not None:
-        kl = (logp_new - logp_ref).mean()
-        return pg + beta_kl * kl
-    return pg
+# Two-token completed response, reward only at EOS.
+r = torch.tensor([0.0, 1.0])
+v = torch.tensor([0.2, 0.4])
+nv = torch.tensor([0.4, 99.0])  # Terminal next value must be ignored.
+adv, targets = gae(r, v, nv, torch.tensor([False, True]), torch.tensor([False, True]))
+assert torch.allclose(adv, torch.tensor([0.8, 0.6]))
+assert torch.allclose(targets, torch.tensor([1.0, 1.0]))
+
+# Segment A is artificially cut off; array entry B starts another episode.
+# A bootstraps from its own final observation (0.7), never B's value (10).
+adv, targets = gae(
+    torch.tensor([0.0, 1.0]),
+    torch.tensor([0.2, 10.0]),
+    torch.tensor([0.7, 0.0]),
+    torch.tensor([False, True]),
+    torch.tensor([True, True]),
+)
+assert torch.allclose(adv, torch.tensor([0.5, -9.0]))
+assert torch.allclose(targets, torch.tensor([0.7, 1.0]))
+print("GAE terminal and cutoff checks passed")
 ```
 
-### DAPO additions to GRPO (the four tricks)
+In the first example, the terminal residual is $1-0.4=0.6$. The previous residual is $0+0.4-0.2=0.2$, so with $\gamma=\lambda=1$, its advantage is $0.2+0.6=0.8$. The critic targets become 1 at both positions. In the cutoff example, the advantage is $0+0.7-0.2=0.5$: treating the cutoff as terminal would incorrectly produce $-0.2$.
+
+The terminal/cutoff distinction is also explained in the [Gymnasium time-limit documentation](https://gymnasium.farama.org/tutorials/gymnasium_basics/handling_time_limits/). Use the **final pre-reset observation** to calculate a truncated transition's `next_values`; auto-reset environments may otherwise supply the next episode's first observation. Padding needs a separate valid-token mask and must not contribute to actor or critic means. The code accepts one stream without padding to keep these boundary rules visible.
+
+A maximum response length is not automatically an artificial cutoff. If the benchmark defines exceeding the token budget as terminal failure, apply that contract and its reward; do not bootstrap as though unlimited continuation were allowed. If a rollout fragment merely stops collecting a continuing trajectory, bootstrapping is appropriate.
+
+**Say it aloud.** “GAE propagates value residuals backward. I use one mask for whether a next-state value exists and another for whether the next stored step belongs to the same trace. Natural termination removes the bootstrap; an artificial cutoff retains the final-state value but must not leak credit across a reset.”
+
+
+<a id="7-the-2024-2025-frontier-post-grpo-methods"></a>
+
+## Group-based reinforcement learning: GRPO, RLOO, and what the variants change
+
+The problem is simple to state: a model can produce several answers to the same question, and some answers are better. How do we move probability toward the better ones without paying for a separately trained value model? Group methods use the other sampled answers as a comparison point. They save critic memory; they do not make generation, grading, or stable optimization free.
+
+### Derive the advantage before memorizing the acronym
+
+An **advantage** is a reward relative to a baseline. A positive advantage means “reinforce this sampled behavior”; a negative one means “reduce its probability.” It is not an intrinsic truth score: a correct answer can have zero relative advantage when all its siblings also succeed.
+
+For one prompt $x$, sample $K$ completions independently from a frozen rollout policy $\pi_{\mathrm{old}}$. Let their scalar rewards be $r_1,\ldots,r_K$. One outcome-reward GRPO convention uses:
+
+$$
+\mu=\frac1K\sum_{i=1}^K r_i,\qquad
+\sigma=\sqrt{\frac1K\sum_{i=1}^K(r_i-\mu)^2},\qquad
+A_i=\frac{r_i-\mu}{\sigma+\varepsilon_{\mathrm{std}}}.
+$$
+
+This explicitly uses the **population** standard deviation over the sampled group: denominator $K$, not $K-1$. Implementations can choose another convention, so state yours. The small nonnegative $\varepsilon_{\mathrm{std}}$ is numerical stabilization; it is different from the PPO clipping threshold.
+
+If $\sigma=0$, every centered reward is zero. Define $A_i=0$, including when $\varepsilon_{\mathrm{std}}=0$; do not evaluate an undefined $0/0$. An all-success or all-failure binary-reward group gives **zero task-reward gradient**. An independent KL penalty or entropy term may still give a gradient.
+
+**Worked example.** With $[1,1,0,0]$, $\mu=0.5$ and $\sigma=0.5$. With zero stabilization and the explicit zero-variance guard, the advantages are $[1,1,-1,-1]$. With stabilization $10^{-8}$ they are almost those values. Sample-standard-deviation code instead produces approximately $[0.866,0.866,-0.866,-0.866]$. Neither discrepancy is mysterious: the denominator changed.
+
+This outcome-reward version gives the same $A_i$ to every response token. The [DeepSeekMath paper](https://arxiv.org/abs/2402.03300) introduced GRPO with group-relative reward comparisons and a clipped policy objective, avoiding the conventional critic. Its formulation also discusses process supervision; “GRPO” need not mean one universal reward design.
+
+### From advantages to a token loss
+
+Let $t$ index response tokens, excluding the prompt and padding. Compare the new and rollout policies on the **same sampled token and same prefix**:
+
+$$
+\rho_{i,t}(\theta)=
+\exp\!\left[\log\pi_\theta(y_{i,t}\mid x,y_{i,<t})
+-\log\pi_{\mathrm{old}}(y_{i,t}\mid x,y_{i,<t})\right].
+$$
+
+The clipped surrogate to maximize is:
+
+$$
+u_{i,t}=\min\!\left(\rho_{i,t}A_i,
+\operatorname{clip}(\rho_{i,t},1-\epsilon_{\mathrm{low}},
+1+\epsilon_{\mathrm{high}})A_i\right).
+$$
+
+The minimized task loss is a reduction of $-u$. For a positive advantage, increasing the sampled token's probability helps until the favorable increase is clipped. For a negative advantage, the favorable direction is decreasing its probability. Clipping is asymmetric in effect because of the minimum and the sign of $A$; it is not a command to zero every gradient whenever the ratio leaves the interval.
+
+**Check the sign with numbers.** Take a clipping interval $[0.8,1.2]$. If $A=1$ and $\rho=1.5$, the unclipped value is 1.5 and the clipped value is 1.2: the minimum is 1.2, so the favorable probability increase stops earning extra surrogate reward. If $A=-1$ and $\rho=1.5$, the two values are −1.5 and −1.2: the minimum is −1.5. This unfavorable probability increase is still penalized, rather than being protected by clipping. If $A=-1$ and $\rho=0.5$, the minimum is −0.8, so the favorable decrease is clipped. This is why replacing the whole expression with `clipped_ratio * advantage` is wrong.
+
+The ratio is token-level here. Summing log-probabilities across the response before exponentiating instead creates a sequence importance ratio, which can have very different variance and is a different objective.
+
+Keep two frozen models conceptually separate. **Old** generated this rollout batch and supplies importance-ratio denominators. **Reference** anchors the policy to a chosen earlier model, often an SFT checkpoint. Updating old each rollout batch does not provide the same anchor as penalizing divergence from a fixed reference. A zero KL coefficient means that explicit penalty is absent.
+
+### Three normalizations, three weighting choices
+
+Write $L_i$ for valid response length and $N$ for the number of responses across the minibatch. Ignoring the optional KL term, compare:
+
+$$
+\mathcal L_{\mathrm{response}}=-\frac1N\sum_i\frac1{L_i}\sum_tu_{i,t},
+\qquad
+\mathcal L_{\mathrm{token}}=-\frac{\sum_{i,t}u_{i,t}}{\sum_iL_i},
+\qquad
+\mathcal L_{\mathrm{constant}}=-\frac1{NC}\sum_{i,t}u_{i,t}.
+$$
+
+The first gives each response equal weight, so an individual token in a long response gets less weight. The second gives each valid token equal weight, so longer responses contribute more terms. The third uses a fixed $C$, such as the configured response budget, avoiding a denominator that changes with sampled lengths. Token and constant reductions differ by a batch-dependent scale; that scale can affect optimization across batches. In distributed training, compute the intended global numerator and denominator, rather than averaging workers' local means when token counts differ.
+
+Suppose two responses have lengths 2 and 8. Under response averaging, each short-response token has weight $1/4$ and each long-response token $1/16$. Under token averaging all have weight $1/10$. That is a genuine weighting change, not a formatting detail. Choosing a convention requires naming the objective, not just saying “take the mean.”
+
+### A standalone PyTorch implementation you can explain
+
+The following teaching implementation starts with logits for fixed sampled response prefixes. It implements the clipped loss, the three reductions, masking, detached rollout quantities, and an optional **exact categorical KL at each supplied prefix**. It is not a model, rollout engine, or distributed trainer. All logits must be finite; every response must contain at least one valid token.
 
 ```python
-def dapo_loss(logp_new, logp_old, rewards, response_mask,
-              eps_low=0.2, eps_high=0.28,                     # (1) Clip-Higher
-              beta_kl=0.0):                                    # often 0 — KL handled via ref-policy snapshot
-    """
-    response_mask: [B, K, L] — 1 on response tokens (excluding prompt).
-    Implements all four DAPO tricks. (Dynamic sampling is done at the data layer:
-    drop prompts where rewards.std(dim=1) == 0.)
-    """
-    # Group-relative advantage
-    mu   = rewards.mean(dim=1, keepdim=True)
-    A    = (rewards - mu).unsqueeze(-1)                        # (Dr. GRPO style: no σ)
+import torch
+import torch.nn.functional as F
 
-    # (1) Clip-Higher: asymmetric clip
-    ratio = torch.exp(logp_new - logp_old)
-    surr1 = ratio * A
-    surr2 = torch.clamp(ratio, 1 - eps_low, 1 + eps_high) * A
 
-    # (3) Token-level loss: average over tokens, not samples
-    token_loss = -torch.min(surr1, surr2)                      # [B, K, L]
-    return (token_loss * response_mask).sum() / response_mask.sum()
+def grouped_policy_loss(new_logits, old_logp, token_ids, rewards, mask,
+                        ref_logits=None, beta=0.0, standardize=True,
+                        std_epsilon=1e-8, clip_low=0.2, clip_high=0.2,
+                        reduction="response", constant=4):
+    # new_logits: [B, K, T, V]; all other token tensors: [B, K, T].
+    # rewards: [B, K]. mask is True only on generated response tokens.
+    if std_epsilon < 0 or beta < 0 or not 0 <= clip_low < 1 or clip_high < 0:
+        raise ValueError("Invalid stabilization, KL, or clipping setting")
+    if new_logits.ndim != 4:
+        raise ValueError("Expected logits [B, K, T, V]")
+    shape = new_logits.shape[:-1]
+    if (old_logp.shape != shape or token_ids.shape != shape
+            or mask.shape != shape or rewards.shape != shape[:2]):
+        raise ValueError("Incompatible tensor shapes")
+    if mask.dtype != torch.bool:
+        raise ValueError("mask must be boolean")
+    lengths = mask.sum(-1)
+    if (lengths == 0).any():
+        raise ValueError("Every response needs a valid token")
+
+    # Reward calculations are rollout statistics, never trainable targets.
+    centered = rewards.detach() - rewards.detach().mean(1, keepdim=True)
+    if standardize:
+        std = centered.square().mean(1, keepdim=True).sqrt()
+        denominator = torch.where(std > 0, std + std_epsilon,
+                                  torch.ones_like(std))
+        advantage = centered / denominator
+    else:
+        advantage = centered
+    advantage = advantage.detach().unsqueeze(-1)
+
+    log_probs = F.log_softmax(new_logits, dim=-1)
+    logp = log_probs.gather(-1, token_ids.unsqueeze(-1)).squeeze(-1)
+    ratio = (logp - old_logp.detach()).exp()
+    clipped = ratio.clamp(1 - clip_low, 1 + clip_high)
+    token_loss = -torch.minimum(ratio * advantage, clipped * advantage)
+
+    if beta:
+        if ref_logits is None or ref_logits.shape != new_logits.shape:
+            raise ValueError("Matching reference logits required for KL")
+        ref_log_probs = F.log_softmax(ref_logits.detach(), dim=-1)
+        # Exact KL(new || reference) over vocabulary at each stored prefix.
+        kl = (log_probs.exp() * (log_probs - ref_log_probs)).sum(-1)
+        token_loss = token_loss + beta * kl
+
+    token_loss = torch.where(mask, token_loss, torch.zeros_like(token_loss))
+    if reduction == "response":
+        return (token_loss.sum(-1) / lengths).mean()
+    if reduction == "token":
+        return token_loss.sum() / mask.sum()
+    if reduction == "constant" and constant > 0:
+        return token_loss.sum() / (lengths.numel() * constant)
+    raise ValueError("Unknown reduction or invalid constant")
+
+
+torch.manual_seed(7)
+new = torch.randn(1, 4, 3, 5, dtype=torch.float64, requires_grad=True)
+tokens = torch.tensor([[[0, 1, 2], [1, 2, 0], [2, 3, 1], [3, 1, 0]]])
+mask = torch.tensor([[[True, True, False], [True, True, True],
+                      [True, False, False], [True, True, False]]])
+old = new.detach().log_softmax(-1).gather(
+    -1, tokens.unsqueeze(-1)).squeeze(-1).clone().requires_grad_()
+rewards = torch.tensor([[1., 1., 0., 0.]], requires_grad=True)
+reference = torch.zeros_like(new, requires_grad=True)
+loss = grouped_policy_loss(new, old, tokens, rewards, mask,
+                           reference, beta=0.02)
+loss.backward()
+assert torch.isfinite(loss)
+assert new.grad[~mask].abs().sum() == 0  # No prompt/padding gradient.
+assert old.grad is None and rewards.grad is None and reference.grad is None
+
+# Equal rewards: zero task gradient even with std_epsilon=0.
+new2 = new.detach().clone().requires_grad_()
+zero_task = grouped_policy_loss(new2, old, tokens,
+                                torch.ones(1, 4), mask, std_epsilon=0)
+zero_task.backward()
+assert new2.grad.abs().sum() == 0
+
+# The same equal rewards do not remove the separate KL gradient.
+new3 = new.detach().clone().requires_grad_()
+regularized = grouped_policy_loss(new3, old, tokens,
+                                  torch.ones(1, 4), mask,
+                                  reference, beta=0.1, std_epsilon=0)
+regularized.backward()
+assert new3.grad.abs().sum() > 0
+print("Masking, detached targets, zero-variance and KL checks passed.")
 ```
 
-The 4 DAPO tricks in code:
-1. **Clip-Higher** → asymmetric `eps_low`, `eps_high` (line 1).
-2. **Dynamic sampling** → filter `rewards.std(dim=1) > 0` at data prep (not loss).
-3. **Token-level loss** → `sum / sum` over response tokens (last line).
-4. **Overlong-reward shaping** → applied to `rewards` before the loss (e.g., `r -= alpha * max(0, len - L_target)`).
+The exact conditional KL above is expensive because it uses the full vocabulary. Its prefixes come from the old-policy rollout batch: this is a regularizer on those stored contexts, not an exact expectation over all trajectories of the new policy. Production implementations often use sampled estimators; specify their sampling distribution and gradient convention. Simply averaging `logp_new - logp_ref` on old-policy samples is not automatically an unbiased new-policy KL estimator.
 
-### RLOO loss (REINFORCE Leave-One-Out)
+### RLOO: why leaving out the sample matters
+
+RLOO uses the mean reward of the *other* completions as a baseline:
+
+$$
+b_{-i}=\frac1{K-1}\sum_{j\ne i}r_j,\qquad
+A_i^{\mathrm{LOO}}=r_i-b_{-i}
+=\frac{K}{K-1}(r_i-\mu),\qquad K\geq2.
+$$
+
+For $[1,1,0,0]$, this gives $[2/3,2/3,-2/3,-2/3]$. Thus leave-one-out and group-mean-centered rewards have the same direction, with a factor $K/(K-1)$ before any standardization or clipping.
+
+A small implementation, with supplied per-token action log-probabilities, makes the leave-one-out baseline and reduction explicit. It uses an illustrative fixed rollout batch; a real actor supplies these log-probabilities by teacher forcing its recorded samples.
 
 ```python
-def rloo_loss(logp, rewards):
-    """
-    logp:    [B, K, L] — policy log-probs of each rollout.
-    rewards: [B, K]    — scalar reward per rollout.
-    """
-    K = rewards.shape[1]
-    # Each rollout's baseline = mean of OTHER K-1 rollouts
-    sum_r = rewards.sum(dim=1, keepdim=True)                   # [B, 1]
-    baseline = (sum_r - rewards) / (K - 1)                     # [B, K]
-    A = (rewards - baseline).unsqueeze(-1)                     # [B, K, 1]
-    return -(logp.sum(dim=-1) * A.squeeze(-1)).mean()          # REINFORCE with leave-one-out baseline
+import torch
+
+logp = torch.full((1, 4, 3), -0.7, requires_grad=True)
+mask = torch.tensor([[[1, 1, 0], [1, 1, 1], [1, 0, 0], [1, 1, 0]]],
+                    dtype=torch.bool)
+rewards = torch.tensor([[1.0, 1.0, 0.0, 0.0]])
+k = rewards.shape[1]
+assert k >= 2
+baseline = (rewards.sum(1, keepdim=True) - rewards) / (k - 1)
+advantage = (rewards - baseline).detach()
+sequence_logp = (logp * mask).sum(-1)
+loss = -(sequence_logp * advantage).mean()  # Mean over sampled responses.
+loss.backward()
+assert torch.allclose(advantage, torch.tensor([[2/3, 2/3, -2/3, -2/3]]))
+assert logp.grad[~mask].abs().sum() == 0
+assert logp.grad[0, 0, 0] < 0 and logp.grad[0, 2, 0] > 0
+print("RLOO advantages:", advantage.tolist())
 ```
 
-### Step-DPO loss (process-level)
+The sequence log-probability is a **sum over action tokens**. Adding a division by each response's sampled length would change this estimator's weighting.
 
-Same as DPO but applied to (good_step, bad_step) pairs at each reasoning step instead of full responses. Implementation: split each response by step delimiter (e.g., newline), apply DPO loss per step pair, sum.
+Why call the baseline unbiased? Conditional on the prompt, independent on-policy sibling samples do not depend on sample $i$'s sampled action. Treat their baseline as fixed during differentiation. The score-function identity gives $\mathbb E[b_{-i}\nabla\log\pi(y_i\mid x)]=0$, so baseline subtraction preserves the expected REINFORCE gradient. Including the sample itself in the group mean instead scales that expected gradient by $(K-1)/K$ in this simple fixed-$K$, unclipped setting. That is not the same statement as a completely unrelated direction of bias.
 
-> **Saying it out loud.** If you're asked to code one of these on a whiteboard, the thing to internalise is that they're all a few lines once you have sequence log-probs. DPO is: subtract reference log-ratios, scale by beta, take `logsigmoid`, negate. GRPO is: z-score the rewards within each prompt's group, broadcast that scalar across the tokens, then PPO clip. The bug interviewers watch for is the masking — log-probs must be summed over response tokens only, never over the prompt, and forgetting that silently rewards the model for the user's own text.
+Sequence REINFORCE uses $A_i\sum_t\nabla\log\pi(y_{i,t}\mid x,y_{i,<t})$. It does not divide each sequence's gradient by its variable length unless that reweighting is intended. Clipping, sample-dependent normalization, nonindependent sibling generation and stale-data reuse require separate analysis; “leave-one-out” alone does not make a whole training system unbiased. The [RLOO paper](https://arxiv.org/abs/2402.14740) studies a critic-free sequence-level REINFORCE alternative. Its empirical results are not a theorem that RLOO wins at every rollout budget.
 
----
+### What DAPO and Dr. GRPO actually contribute
 
-## 15. The 12 most-asked alignment interview questions
+The [DAPO paper](https://arxiv.org/abs/2503.14476) combines asymmetric clipping, dynamic sampling, token-level loss reduction and overlong-reward handling in its reported long-reasoning recipe. Its group advantage retains reward-standard-deviation normalization. Dynamic sampling filters binary-reward groups without a mixture of successes and failures; it does not merely “sample harder problems.” All-failure groups may be too hard. Filtering changes the training distribution and costs additional generation. Its reported configuration removes the explicit KL penalty; a refreshed rollout snapshot is not an equivalent substitute for that penalty.
 
-(Brief answers; full grilling in [`INTERVIEW_GRILL.md`](INTERVIEW_GRILL.md).)
+The [Dr. GRPO paper](https://arxiv.org/abs/2503.20783) targets response-length and question-difficulty reweighting: remove group-standard-deviation scaling and use a fixed loss denominator instead of each response's sampled length. In the code above, `standardize=False` with `reduction="constant"` illustrates those choices, not the paper's entire training system. “Unbiased” must be read relative to the analyzed objective and estimator assumptions; clipping and finite-sample baseline details still need their own qualifications.
 
-1. **Walk me through the RLHF pipeline.** SFT → reward model on preference pairs → PPO with KL penalty.
-2. **Why do we need a KL penalty?** Bound reward hacking; preserve capabilities; stay in RM's training distribution.
-3. **Walk me through DPO derivation.** Solve the RLHF objective in closed form; substitute optimal-policy form into Bradley-Terry; partition function cancels; supervised loss.
-4. **DPO vs PPO trade-offs?** DPO simpler, more stable, off-policy. PPO on-policy, more expressive, harder to train.
-5. **What's reward hacking?** Policy exploits RM errors instead of being good. Bound by KL anchor; detect by gap with held-out RM or human judges.
-6. **What's GRPO?** Replace PPO's value function with group-mean baseline from $K$ rollouts. DeepSeek-R1's algorithm.
-7. **What's Constitutional AI?** Use AI critique against written principles to generate preference pairs without human labelers for harmlessness.
-8. **What's process vs outcome supervision?** Reward each reasoning step (process) vs only the final answer (outcome). Process is denser, harder to label, often better for reasoning.
-9. **Why is the reward model not equal to true human preference?** Trained on finite pairs, has biases (length, certainty, style). Goodhart's law.
-10. **What's KTO?** Preference learning from unpaired thumbs-up / thumbs-down feedback. Asymmetric loss (Kahneman-Tversky inspired).
-11. **What's the alignment tax?** Capability loss from RL training. Mitigated by KL anchor, careful $\beta$, mixed-data SFT.
-12. **What's IPO?** Bounded variant of DPO that doesn't blow up on near-deterministic preferences.
+Do not explain difficulty reweighting as “all rewards agree, so division explodes.” Those groups have zero centered reward. For a mixed binary group, $\sigma=\sqrt{\hat p(1-\hat p)}$. Scaling by $1/\sigma$ changes a prompt's effective weight relative to an unnormalized objective, including near-all-success and near-all-failure groups. For continuous rewards, z-scoring can turn tiny but noisy differences into order-one relative signals. This can amplify the *importance of noise*, without implying arbitrarily large normalized advantages for every nearly constant group.
 
----
+Neither paper establishes a universal default optimizer. Compare variants at matched total generation, grading and training cost, with the same verifier and independent evaluation.
 
-## 16. Recommended drill plan
+<a id="12-online-vs-offline-rl-for-alignment"></a>
 
-1. Master the RLHF objective and the Bradley-Terry preference model.
-2. Whiteboard the DPO derivation end-to-end (closed-form policy → log substitution → $Z$ cancels → loss).
-3. Master the KL term: why it's there, how $\beta$ controls behavior, what happens at extremes.
-4. Know GRPO's value-function-replacement trick.
-5. Know Constitutional AI / RLAIF concept and motivation.
-6. Know the failure modes by name: reward hacking, KL blowup, mode collapse, sycophancy, overoptimization.
-7. Drill [`INTERVIEW_GRILL.md`](INTERVIEW_GRILL.md).
+### Sequence-level and importance-weight variants: GSPO and CISPO
 
----
+**GSPO** uses a length-normalized sequence-likelihood ratio and sequence-level clipping:
 
-## 17. Further reading
+$$
+s_i(\theta)=\exp\left[\frac1{L_i}\sum_t
+\left(\log\pi_\theta(y_{i,t}\mid h_{i,t})-
+\log\pi_{\mathrm{old}}(y_{i,t}\mid h_{i,t})\right)\right].
+$$
 
-- Christiano et al., "Deep reinforcement learning from human preferences" (2017).
-- Stiennon et al., "Learning to summarize with human feedback" (2020).
-- Ouyang et al., "Training language models to follow instructions with human feedback" (InstructGPT, 2022).
-- Bai et al., "Constitutional AI" (Anthropic, 2022).
-- Rafailov et al., "Direct Preference Optimization" (DPO, 2023).
-- Schulman et al., "Proximal Policy Optimization" (PPO, 2017).
-- Azar et al., "A General Theoretical Paradigm to Understand Learning from Human Preferences" (IPO, 2023).
-- Ethayarajh et al., "KTO: Model Alignment as Prospect Theoretic Optimization" (2024).
-- Hong et al., "ORPO: Monolithic Preference Optimization without Reference Model" (2024).
-- Meng et al., "SimPO: Simple Preference Optimization with a Reference-Free Reward" (2024).
-- Shao et al., "DeepSeekMath: Pushing the Limits of Mathematical Reasoning in Open Language Models" (GRPO, 2024).
-- DeepSeek-R1 paper (2025) — most prominent demonstration of GRPO at scale.
-- Lightman et al., "Let's Verify Step by Step" (process supervision, 2023).
-- Gao et al., "Scaling Laws for Reward Model Overoptimization" (Goodhart curves, 2023).
-- Tülu 2 / 3 papers (Allen AI) — modern open recipes.
-- Lambert et al., "RewardBench" — RM evaluation.
+Here $L_i$ counts response tokens and $h_{i,t}$ is the recorded prefix. **Implement:** sum masked log-ratio differences per response, divide by its valid length, exponentiate and use that response weight in the specified clipped objective. This is a geometric mean of token ratios; its length normalization is not exact unnormalized trajectory importance sampling. **Toy:** token ratios 2 and 0.5 produce sequence weight 1, while token-level GRPO sees two very different ratios. The objective and clipping unit have changed. See [GSPO](https://arxiv.org/abs/2507.18071); compare variants under matched budgets rather than assuming universal superiority.
 
-**2024–2025 frontier:**
+**CISPO**, described in [MiniMax-M1](https://arxiv.org/abs/2506.13585), clips the importance **weight**, detaches that weight, and multiplies it by advantage and current token log-probability. A simplified minimized token term is $-\operatorname{stopgrad}(\operatorname{clip}(\rho_t,l,u))A_t\log\pi_\theta(a_t\mid h_t)$, with detached $A_t$. Its weighting/reduction is part of the recipe. **Toy:** positive advantage 1, ratio 1.5 and upper weight cap 1.2 still give a nonzero log-probability gradient weighted by 1.2, whereas PPO's favorable clipped branch is flat there. Clipping weights introduces bias; it does not guarantee stable training or repair arbitrary stale data.
 
-- Yu et al., "DAPO: An Open-Source LLM Reinforcement Learning System at Scale" (ByteDance Seed, 2025) — Clip-Higher, Dynamic Sampling, token-level loss, overlong-reward shaping.
-- Liu et al., "Understanding R1-Zero-Like Training: A Critical Perspective" (Dr. GRPO, 2025).
-- Ahmadian et al., "Back to Basics: Revisiting REINFORCE Style Optimization for Learning from Human Feedback in LLMs" (RLOO, 2024).
-- Yuan et al., "Self-Rewarding Language Models" (Meta, 2024).
-- Chen et al., "Self-Play Fine-Tuning Converts Weak Language Models to Strong Language Models" (SPIN, 2024).
-- Lai et al., "Step-DPO: Step-wise Preference Optimization" (2024).
-- Zeng et al., "Token-level Direct Preference Optimization" (TDPO, 2024).
-- Munos et al., "Nash Learning from Human Feedback" (NLHF, DeepMind 2024).
-- DeepSeek-R1, Qwen QwQ, Kimi K1.5 — recent frontier reasoning system papers using GRPO/DAPO.
-- Allen AI Tülu 3 paper (2024) — modern open recipes including iterative DPO.
+### Choose the method by the signal and the bottleneck
 
-If you internalize this document, post-training stops being a black box and becomes a coherent algorithmic stack.
+| Method | Training signal | Main practical tradeoff |
+|---|---|---|
+| SFT | Demonstrated target responses | Directly teaches desired outputs; demonstration coverage limits what is supervised. |
+| DPO | Preferred/rejected response pairs | No online rollout loop required for a fixed dataset; stale or biased pairs can limit progress. |
+| PPO | On-policy rewards and usually a learned critic | More machinery and critic training, but supports value-based credit estimates. |
+| GRPO | Relative rewards from same-prompt groups | Removes critic; needs useful within-group comparisons and careful normalization. |
+| RLOO | Reward minus other samples' mean | Simple sequence-level baseline; needs multiple independent sibling samples. |
+
+DPO still commonly uses a frozen reference or precomputed reference scores. It does not guarantee “one model's memory.” PPO and GRPO collect data from a rollout snapshot, then may reuse it for several updates; after the first update the current policy is already different from the sampling policy. Importance ratios and update limits address that mismatch imperfectly, not magically.
+
+### Outcome rewards, process rewards, and credit assignment
+
+An outcome reward grades the final result: did the program pass its tests? A process reward grades intermediate steps: was this transformation valid? Outcome supervision is often easier to automate but offers coarse credit. A correct final answer does not establish that every reasoning step was useful; repeating its scalar advantage over tokens does not reveal causal credit.
+
+Process labels can locate mistakes earlier, but they require reliable step definitions and grading. A superficially plausible step can receive high reward while leading to a wrong answer. Summing step rewards may also encourage extra steps unless the objective handles that incentive. Neither reward type makes hacking impossible: programs can overfit incomplete tests, answer parsers can be exploited, and a process grader can prefer convincing explanations over correct reasoning. Validate verifiers independently and use fresh hidden tasks.
+
+### Training compute, inference compute, and distillation
+
+Online RL spends training compute generating, grading and updating. Best-of-$N$ spends inference compute generating candidates and selecting one; the weights need not change. Both depend on a selector that can actually identify a good candidate. A pass@N oracle that knows the answer is not a deployable selection algorithm.
+
+Rejection-sampling fine-tuning keeps successful or high-scoring generations and trains on them with SFT. Distillation trains a student on a teacher's outputs or distributions; those outputs may themselves come from search or RL. These can move some expensive search behavior into a cheaper deployed policy, but success depends on the quality and diversity retained. Filtering all failures removes useful negative evidence, and a student's imitation loss is not a guarantee that it acquired the teacher's robust capabilities. Compare final held-out quality, cost and latency, not just training loss.
+
+### Interview follow-ups you should be able to answer
+
+**Why did entropy collapse while reward rose?** The policy may be concentrating on a narrow rewarded pattern. Check token entropy, distinct solutions, per-slice reward, held-out success, response length, clipping fraction and KL together. Verify the reward is not exploitable before tuning exploration. Smaller updates, better task coverage, altered clipping or entropy regularization are hypotheses to test, not guaranteed cures. Maximizing diversity alone can produce diverse nonsense.
+
+**Does GRPO need SFT first?** Not by definition. It needs a starting policy that can sample useful, gradable behavior with a nonzero learning signal under the chosen reward. If every group fails, relative binary rewards supply no task gradient. Better demonstrations, an appropriate prompt template, easier training tasks or a more informative reliable reward may help. The best initialization is an empirical choice under a compute budget.
+
+**What would you debug before changing the optimizer?** Confirm rewards match the sampled completions; inspect prompt/response masking and EOS handling; verify old log-probabilities use the actual rollout policy and sampling convention; test zero-variance groups, length reductions and detached statistics. Track truncation, stale rollout age, gradient norm and verifier errors. An impressive optimizer name cannot repair a reward attached to the wrong response.
+
+**How would you compare two recipes fairly?** Fix initialization, task pool, verifier, evaluation protocol and inference budget; account for extra rollouts discarded by dynamic sampling. Run multiple seeds where feasible and report uncertainty across independent tasks. Include the simple baseline. A gain per update can disappear when measured per generated token or GPU-hour.
+
+
+<a id="10-the-kl-anchor-more-than-a-regularization-term"></a>
+
+## Derive the KL-regularized optimum instead of memorizing it
+
+**The problem.** Maximizing an imperfect reward alone encourages exploiting the scorer. A reference distribution supplies a preference for staying near a chosen starting policy. For one prompt, write
+
+$$
+J(\pi)=\sum_y\pi(y)r(y)
+-\beta\sum_y\pi(y)\log\frac{\pi(y)}{\pi_{\mathrm{ref}}(y)},
+\qquad\beta>0.
+$$
+
+Here $\pi_{\mathrm{ref}}$ is usually a frozen SFT policy. The second sum is $D_{\mathrm{KL}}(\pi\|\pi_{\mathrm{ref}})$, the KL from the current policy to the reference; naming conventions such as “forward” and “reverse” vary with which distribution is called the target. We suppress conditioning on $x$ to make the algebra readable, require probabilities to sum to one, and restrict to the reference's support. Assume $Z(x)$ is finite so the reweighted distribution can be normalized.
+
+Introduce a multiplier $\alpha$ for normalization and differentiate with respect to $\pi(y)$:
+
+$$
+r(y)-\beta\left(\log\frac{\pi(y)}{\pi_{\mathrm{ref}}(y)}+1\right)+\alpha=0.
+$$
+
+Rearranging and normalizing gives
+
+$$
+\pi^*(y\mid x)=\frac{\pi_{\mathrm{ref}}(y\mid x)e^{r(x,y)/\beta}}{Z(x)},
+\quad
+Z(x)=\sum_y\pi_{\mathrm{ref}}(y\mid x)e^{r(x,y)/\beta}.
+$$
+
+This says: start from the reference probabilities and multiply each by an exponentiated reward. The normalizer makes the results sum to one. Equivalently,
+
+$$
+J(\pi)=\beta\log Z(x)-\beta D_{\mathrm{KL}}(\pi\|\pi^*),
+$$
+
+so the unrestricted distributional optimum is $\pi^*$. A finite neural network with finite training does not automatically reach it.
+
+**With numbers.** Let the reference assign two answers probability 0.5 each, with rewards 1 and 0. For $\beta=0.5$, the better answer receives $e^2/(e^2+1)\approx0.881$. For $\beta=1$, it receives about 0.731. A larger coefficient means less movement for this fixed reward scale. Multiplying all rewards and $\beta$ by the same positive factor leaves the optimum unchanged.
+
+KL is a regularizer, **not a guarantee** against reward hacking, safety failures, or capability loss. A small average divergence can still permit an important rare failure. Monitor held-out human or verified quality and task-specific regressions in addition to reward and KL.
+
+The sampled quantity $\log\pi_\theta(y\mid x)-\log\pi_{\mathrm{ref}}(y\mid x)$ can be negative for one response. Its expectation is the nonnegative KL only when sampled under the corresponding current policy. A stale rollout batch measures a different expectation unless the estimator accounts for that difference.
+
+**Say it aloud.** “The KL-regularized optimum is the reference reweighted by exponential reward. Beta trades off reward and movement relative to that reward's units. It discourages drift but cannot certify alignment. I would always separate the reference anchor from the policy that collected the latest rollouts.”
+
+
+
+<a id="5-dpo-the-elegant-collapse"></a>
+
+## DPO: eliminate the explicit reward model by changing the parameterization
+
+Solve the previous expression for reward:
+
+$$
+r(x,y)=\beta\log\frac{\pi^*(y\mid x)}{\pi_{\mathrm{ref}}(y\mid x)}+\beta\log Z(x).
+$$
+
+For two answers to the **same prompt**, the $\beta\log Z(x)$ terms cancel in the reward difference. Substitute into Bradley–Terry and parameterize the optimal policy with $\pi_\theta$:
+
+$$
+\mathcal L_{\mathrm{DPO}}
+=-\mathbb E\log\sigma\left(\beta\left[
+\log\frac{\pi_\theta(y_w\mid x)}{\pi_{\mathrm{ref}}(y_w\mid x)}
+-\log\frac{\pi_\theta(y_l\mid x)}{\pi_{\mathrm{ref}}(y_l\mid x)}
+\right]\right).
+$$
+
+The trainable policy now supplies an implicit reward difference. Standard offline DPO trains on fixed preference pairs without sampling a fresh completion inside each optimization step. It removes the explicit learned reward model and critic from this training loop. It does not remove the need for good preference data or independent evaluation. This parameterization is the central result of the [DPO paper](https://arxiv.org/abs/2305.18290).
+
+**With numbers.** Suppose chosen and rejected policy log-probabilities are $-3$ and $-5$, while both reference log-probabilities are $-4$. The difference of log-ratios is $(1)-(-1)=2$. With $\beta=0.1$, the logistic input is 0.2 and loss is about 0.598. At policy equals reference, the input is zero and loss is $\log2$, even if the chosen answer was already more probable in absolute terms.
+
+The following complete example uses a tiny token-transition model to expose the masking and gradient. A real transformer replaces its embedding lookup; the sequence likelihood calculation stays the same.
+
+```python
+import copy
+import math
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+torch.manual_seed(3)
+policy = nn.Embedding(6, 6)  # Each input token predicts a next-token distribution.
+reference = copy.deepcopy(policy).requires_grad_(False)
+# 0,1,2 are prompt tokens; 3 or 5 is the answer; 4 is EOS.
+chosen = torch.tensor([[0, 1, 2, 3, 4]])
+rejected = torch.tensor([[0, 1, 2, 5, 4]])
+response_mask = torch.tensor([[0, 0, 0, 1, 1]], dtype=torch.bool)
+
+def sequence_logp(model, ids, target_mask):
+    logits = model(ids[:, :-1])
+    logps = logits.log_softmax(-1)
+    selected = logps.gather(-1, ids[:, 1:, None]).squeeze(-1)
+    return (selected * target_mask[:, 1:]).sum(-1)
+
+def dpo_loss():
+    chosen_lp = sequence_logp(policy, chosen, response_mask)
+    rejected_lp = sequence_logp(policy, rejected, response_mask)
+    with torch.no_grad():
+        ref_chosen_lp = sequence_logp(reference, chosen, response_mask)
+        ref_rejected_lp = sequence_logp(reference, rejected, response_mask)
+    margin = (chosen_lp - ref_chosen_lp) - (rejected_lp - ref_rejected_lp)
+    return -F.logsigmoid(0.1 * margin).mean(), margin
+
+optimizer = torch.optim.Adam(policy.parameters(), lr=0.05)
+initial_loss, _ = dpo_loss()
+assert abs(initial_loss.item() - math.log(2)) < 1e-6
+optimizer.zero_grad()
+initial_loss.backward()
+optimizer.step()
+new_loss, margin = dpo_loss()
+assert margin.item() > 0
+assert new_loss < initial_loss
+assert all(p.grad is None for p in reference.parameters())
+print("DPO loss:", round(initial_loss.item(), 4), "->", round(new_loss.item(), 4))
+```
+
+Use summed response log-probabilities for this standard objective. Dividing each by its response length changes the objective; it can be an intentional variant, but should not be slipped in as a harmless implementation detail. Prompt log-probabilities and padding are excluded. Include the exact reference prompt/template and a consistently handled EOS.
+
+DPO improves a **relative margin**; it does not guarantee the chosen response's absolute probability increases. Both answers can lose probability while the rejected one loses more. Its beta appears inside a logistic loss, changing gradient scale as well as the implied reward-policy mapping. At initialization, a larger beta gives a larger margin derivative; this is compatible with the theoretical optimum moving less under a fixed external reward. Do not infer a universal training-aggressiveness rule without specifying objective, scaling, optimizer, and stopping behavior.
+
+**Say it aloud.** “DPO substitutes the KL-optimal policy form into a pairwise preference likelihood, so the prompt normalizer cancels. The practical loss is logsigmoid of a reference-adjusted log-probability gap. It is simpler than an online actor–critic loop, but fixed-data coverage and reward shortcuts remain concerns.”
+
+
+
+## From rollouts to a training system
+
+<div class="posttraining-diagram">
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="620" viewBox="0 0 900 620" style="max-width:100%;height:auto" role="img" aria-labelledby="pt-title pt-desc"><title id="pt-title">Online post-training data flow</title><desc id="pt-desc">Versioned tasks go to a behavior-policy sampler, trusted verifier, learner and independent evaluation. Updated policy versions return to samplers. The reference is a separate anchor.</desc><defs><marker id="pt-arrow" markerWidth="9" markerHeight="9" refX="8" refY="4" orient="auto"><path d="M0,0 L8,4 L0,8 Z" fill="#335a80"/></marker></defs><rect width="900" height="620" rx="14" fill="#f4f8fc"/><g font-family="Arial,sans-serif" fill="#172e46"><text x="450" y="35" text-anchor="middle" font-size="24" font-weight="700">Online post-training: sample, score, update, evaluate</text>
+<rect x="60" y="65" width="740" height="74" rx="9" fill="white" stroke="#47779e" stroke-width="2"/><text x="430" y="93" text-anchor="middle" font-size="21" font-weight="700">Versioned tasks + isolated starting state</text><text x="430" y="119" text-anchor="middle" font-size="17">Task IDs, prompt mix, tokenizer/template and environment</text>
+<rect x="60" y="167" width="740" height="74" rx="9" fill="white" stroke="#47779e" stroke-width="2"/><text x="430" y="195" text-anchor="middle" font-size="21" font-weight="700">Behavior-policy sampler + tools</text><text x="430" y="221" text-anchor="middle" font-size="17">Record actions, observations, masks and behavior log-probabilities</text>
+<path d="M430,139 L430,162" fill="none" stroke="#335a80" stroke-width="2.5" marker-end="url(#pt-arrow)"/>
+<rect x="60" y="269" width="740" height="74" rx="9" fill="white" stroke="#47779e" stroke-width="2"/><text x="430" y="297" text-anchor="middle" font-size="21" font-weight="700">Trusted verifier / reward workers</text><text x="430" y="323" text-anchor="middle" font-size="17">Store task scores separately from infrastructure failures</text>
+<path d="M430,241 L430,264" fill="none" stroke="#335a80" stroke-width="2.5" marker-end="url(#pt-arrow)"/>
+<rect x="60" y="371" width="740" height="74" rx="9" fill="white" stroke="#47779e" stroke-width="2"/><text x="430" y="399" text-anchor="middle" font-size="21" font-weight="700">Learner: current policy + specified objective</text><text x="430" y="425" text-anchor="middle" font-size="17">Detach rollout targets; optimize; publish a new weight version</text>
+<path d="M430,343 L430,366" fill="none" stroke="#335a80" stroke-width="2.5" marker-end="url(#pt-arrow)"/>
+<rect x="60" y="473" width="740" height="74" rx="9" fill="white" stroke="#47779e" stroke-width="2"/><text x="430" y="501" text-anchor="middle" font-size="21" font-weight="700">Independent checkpoint evaluation</text><text x="430" y="527" text-anchor="middle" font-size="17">Fresh tasks, trusted scoring, matched budgets and regressions</text>
+<path d="M430,445 L430,468" fill="none" stroke="#335a80" stroke-width="2.5" marker-end="url(#pt-arrow)"/>
+<path d="M800,408 L855,408 L855,204 L805,204" fill="none" stroke="#335a80" stroke-width="2.5" marker-end="url(#pt-arrow)"/><text x="875" y="308" text-anchor="middle" font-size="16" transform="rotate(-90 875 308)">sync published policy versions</text><text x="450" y="584" text-anchor="middle" font-size="17">The reference is a separate anchor; the verifier is not differentiated through.</text></g></svg>
+</div>
+
+### Three jobs with different hardware needs
+
+The **sampler** runs generation and tool interactions. The **scorer** computes rewards and verifies outcomes. The **learner** recomputes policy probabilities, constructs the loss and backpropagates. A PPO critic adds value evaluation/training; some group-relative methods avoid a learned critic. Separating the jobs makes bottlenecks visible: idle learner GPUs can mean insufficient rollouts, not slow backpropagation.
+
+A synchronous iteration samples with version $v$, scores those samples, performs the prescribed learner updates, then publishes version $v+1$. This is easier to reason about but may idle resources. An asynchronous system overlaps these jobs using a bounded rollout queue; it improves utilization only if the collected trajectories remain useful and the scorer/environment keeps up.
+
+The data flow is: **versioned prompts → sampler replicas ↔ isolated tool environments → immutable rollout store → reward/verification workers → learner → versioned policy publication → sampler replicas**. A separate evaluator tests published checkpoints on held-out tasks. Add queue age, accepted rollout count and policy lag as telemetry. The diagram keeps sampling, scoring, optimization and independent evaluation separate.
+
+### Why generation can dominate
+
+**Prefill** processes the prompt/context and builds the KV cache. **Decode** generates new tokens sequentially, one conditional step after another. Sampling eight answers to one long prompt can reuse compatible prefix computation in an inference engine, but each answer still needs its own continuation computation and growing cache.
+
+For a standard attention architecture, a rough unsharded KV-memory estimate is
+
+$$
+M_{\mathrm{KV}}\approx2\,L\,N\,T\,H_{\mathrm{KV}}\,d_h\,b,
+$$
+
+where $L$ is layer count, $N$ concurrent sequences, $T$ cached tokens/sequence, $H_{\mathrm{KV}}$ KV heads, $d_h$ head dimension, and $b$ bytes/element. The factor 2 covers keys and values. Sharding, shared prefixes, quantization, sliding windows and architecture-specific caches modify actual usage. Weights, activations and runtime overhead also consume memory.
+
+Increasing concurrent sequences or context length can exhaust cache capacity. Diagnose prompt and response length distributions, prefill/decode time, cache occupancy, queue waiting and active-sequence count. Prefix caching saves compatible repeated **prefill** work; it does not remove the serial decode steps. The [vLLM prefix-caching documentation](https://docs.vllm.ai/en/latest/features/automatic_prefix_caching/) discusses that distinction.
+
+**Toy chain:** Learner waits while samplers process a few extremely long answers → length and stage traces reveal decode-heavy stragglers → use measured token-budget scheduling and a justified response budget → compare accepted rollout throughput and held-out quality. Silently clipping hard responses can create faster but different training data.
+
+### What should be distributed or batched?
+
+Use sampler replicas for independent prompts/continuations and tensor parallelism when an inference model needs multiple GPUs or benefits from it. Learner data parallelism processes distinct training examples; sharding parameters, gradients or optimizer states reduces per-device memory at communication cost. The best allocation depends on model size, sequence lengths, interconnect and relative sampling/scoring/learning rates.
+
+Batch inference requests dynamically when supported. Bucket training sequences by length to reduce padding, or pack sequences with attention boundaries and masks that prevent unintended cross-example conditioning. Balance by **tokens**, not just example count: one 20,000-token agent trajectory can cost far more than ten short answers.
+
+Group-based algorithms require preserving which completions came from the same prompt. Moving examples between minibatches must not silently change the reward-normalization group. Loss normalization also matters: averaging per sequence and averaging across all action tokens weight long responses differently. State the chosen objective instead of treating all reductions as interchangeable. [DeepSeekMath](https://arxiv.org/abs/2402.03300) introduces GRPO's group-relative approach; current [TRL GRPO documentation](https://huggingface.co/docs/trl/grpo_trainer) exposes multiple implementation variants, so pin the version and configuration.
+
+## Asynchrony: stale samples are not fixed by a magic ratio
+
+For a sampled action at recorded history $h_t$, define the behavior distribution $\mu$ and current policy $\pi_\theta$. A token-level importance ratio is
+
+$$
+r_t(\theta)=\frac{\pi_\theta(a_t\mid h_t)}{\mu(a_t\mid h_t)}
+=\exp\bigl(\log\pi_\theta(a_t\mid h_t)-\log\mu(a_t\mid h_t)\bigr).
+$$
+
+If a sampled token had probability 0.1 and now has probability 0.2, its ratio is 2. It is **not** the current-versus-reference ratio. PPO uses a clipped surrogate with advantages; clipping trades away unrestricted reweighting and is not a guarantee that old trajectories become fresh. Sequence-level distribution shift and unseen actions remain issues. See the [original PPO paper](https://arxiv.org/abs/1707.06347).
+
+A single rollout generated several updates ago may have very different action probabilities now. Track policy-version lag, wall-clock age, ratio distributions, effective sample size where meaningful, clip fraction, KL metrics and held-out outcomes. Bound queue depth or accepted lag; resample data outside the algorithm's supported regime. Off-policy correction needs support and manageable variance. A token ratio alone does not repair arbitrary old state distributions, missing rewards or a different environment.
+
+**Sampling convention matters.** Temperature rescales logits; top-k/top-p truncate and renormalize support. The distribution that actually samples tokens may differ from the raw temperature-1 model. If $\mu$ means actual behavior, its stored denominator must reflect that distribution, and the numerator must follow the objective's defined target convention. Top-p sampling can remove actions needed by the target distribution, violating support requirements for exact importance correction. Some practical trainers intentionally use surrogate conventions rather than exact full correction. Record them explicitly; do not mix inference-engine “logprob” fields with learner probabilities without checking what each represents.
+
+Publish weight versions atomically and acknowledge when sampler replicas switch. Prefer one well-defined policy snapshot per rollout; if the system permits changing weights mid-trajectory, record the actual behavior version/probabilities per action and use an algorithm designed for that setting. A version label alone cannot reconstruct probabilities if decoding settings or tokenization were different.
+
+**Toy chain:** Training becomes unstable after queue depth increases → lag and importance ratios rise while rewards stay similar → cap stale queue residence and synchronize sampling more frequently → verify ratio/clip metrics and independent quality recover. A nicer ratio histogram alone does not prove useful learning.
+
+## Reward failures, endings and recovery
+
+### “The verifier crashed. Is that reward zero?”
+
+Not automatically. A wrong answer receiving reward zero is an observed task outcome. A scorer timeout is missing evidence. Store `scorer_error`, preserve the rollout and retry scoring under a bounded, versioned policy. If a task's contract explicitly penalizes a genuine response deadline miss, that is a separate defined outcome. Do not punish a model because an internal reward-service node died.
+
+**Toy chain:** A reward worker runs out of memory on long outputs → zeros correlate with scorer OOM events → repair scorer capacity and re-score saved outputs → verify completion and reward distributions by length before resuming updates. If bad zeros already influenced training, corrected future scores do not erase those past gradients; resume from an appropriate checkpoint or assess the impact explicitly.
+
+### “Does every stopped rollout represent a terminal state?”
+
+No. Store distinct reasons: task complete, explicit failure, sampled EOS, token/tool/time budget exhausted, cancellation and infrastructure error. EOS is a generation event; whether it means successful task completion depends on the task. A truncated answer is not automatically a valid negative example or a successful episode.
+
+In value-based advantage estimation, a TD residual has the form
+
+$$
+\delta_t=r_t+\gamma b_tV(s_{t+1})-V(s_t).
+$$
+
+Here $b_t=0$ at a true terminal boundary; a collection truncation may use $b_t=1$ and bootstrap from a valid final observation, under the chosen continuing-task formulation. If exhausting the budget is itself terminal under the task definition, there is no continuation to invent. Group-reward methods without a critic do not acquire a value bootstrap by renaming truncation. The [GAE paper](https://arxiv.org/abs/1506.02438) explains value-based advantage estimation. Declare truncation treatment, and monitor budget exhaustion separately to detect reward/length artifacts.
+
+### “What must a checkpoint contain?”
+
+Save policy and critic states where applicable, optimizer states, scheduler and step counters, mixed-precision scaler where used, RNG states, data-sampler position, tokenizer/template versions, reward/reference versions, and the complete training configuration. A model-weight export supports inference, not necessarily faithful training continuation.
+
+Also checkpoint the boundary with the outside system: published sampler version, queue/in-flight rollout identities, accepted result IDs and outstanding tool operations. Decide whether recovery drains, validates or discards partially collected trajectories. Restore RNG and sample identities to avoid unintentional duplicate trials, but do not promise bitwise replay across changed distributed kernels, world sizes or remote services.
+
+Run generated code and mutable tool tasks in appropriately isolated environments. Clean local snapshots do not roll back external writes. Use scoped test services, idempotency keys and reconciliation for ambiguous operations. Fencing at result storage prevents stale result acceptance; a broker rejecting new stale calls cannot stop an already-forwarded remote write from finishing. Downstream fencing or explicit in-flight reconciliation is needed where that matters.
+
+**Toy chain:** Worker crashes after a test booking succeeds but before acknowledgment → query/reconcile the operation or retry its stable idempotency key → record one logical outcome and reset the test environment safely → fault-inject the same crash boundary to verify no duplicate booking and no stale result acceptance.
+
+<a id="13-evaluation-how-do-you-know-it-worked"></a>
+
+## Evaluation: did post-training improve the behavior users receive?
+
+Keep held-out prompts and trustworthy verifiers separate from reward-development data. Compare checkpoints on the same tasks, with the same context, tools, time/token budgets and decoding configuration, unless a deliberate budget change is being evaluated. Report task success, important safety constraints, invalid outputs, tool side effects, latency and total sampling/selection cost. Inspect task/language/difficulty slices and uncertainty using the task as the cluster when multiple attempts share it.
+
+**Pass@1** measures one-sample success under the stated protocol. **Pass@k** measures at least one correct among $k$ samples, not whether a deployed selector finds it. For $n$ sampled candidates with $c$ correct and $n\geq k$, the standard per-task estimator is
+
+$$
+\widehat{\operatorname{pass@k}}=1-\frac{\binom{n-c}{k}}{\binom nk},
+$$
+
+taking the numerator as zero when fewer than $k$ candidates are incorrect. The [HumanEval paper](https://arxiv.org/abs/2107.03374) introduces this estimator. State the sampling assumptions and average per-task estimates under the intended task weighting.
+
+With independent attempts of success probability 0.6, three attempts give an idealized at-least-one-success probability $1-0.4^3=93.6\%$. A product making one attempt still offers 60%, not 93.6%. A three-attempt product needs its actual selector, verifier failures and total budget evaluated. Repeated tasks may share failures, so the constant-independent-$p$ calculation is illustrative, not a universal prediction.
+
+**Toy chain:** Training reward rises while held-out pass@1 is flat and outputs become longer → audit reward components, masks and independent verifiers for verbosity shortcuts or grading defects → repair the measured cause on development data → compare fresh held-out, budget-matched runs. Higher reward is evidence about the scoring system; general capability improvement requires independent evidence.
+
+
+## Data, reward audits and experiment design
+
+### Build the supervision for the decision you want
+
+Start with a task mixture and evaluation contract, then create the necessary demonstrations, preference comparisons or verifiable problems. Separate train, reward-development and final evaluation by the relevant source unit: underlying math template, original question, repository, document or time period. Different wording does not guarantee independence. Keep provenance, permitted use, reference versions, duplicate clusters and collection dates so a bad label can be corrected without losing experiment history.
+
+**Preference data:** collect comparisons to the same prompt with relevant context; blind model identity, randomize presentation and allow ties/ambiguity when real. Review disagreements by criterion. A preference for a confidently wrong answer teaches the scorer exactly that mistake. Use appropriately qualified reviewers, calibrate any model judge against independent labels and inspect length/style shortcuts. A larger judge is not an oracle.
+
+**Verifiable data:** test the verifier against known good answers, subtly wrong answers, valid alternatives and malformed or adversarial outputs. Code benchmarks need trustworthy tests and task environments, not merely many repositories. Math problems need correct references and clearly defined answer types. Audit both successful and failed model outputs; reviewing only disagreements misses shared errors.
+
+**Toy chain:** all positive examples are long and all negative ones short → a reward model learns length as a shortcut → use matched-length comparisons and correctness counterexamples → check that held-out preference quality improves without rewarding irrelevant verbosity. Removing all long examples would instead damage coverage; the fix targets the confound.
+
+### Curriculum, zero-signal groups and mixed rewards
+
+With a binary success probability $p$ and $K$ independent samples, the probability a prompt gives a mixed success/failure group is
+
+$$
+P(\text{mixed})=1-p^K-(1-p)^K.
+$$
+
+At $p=0.5,K=4$, it is 87.5%; at $p=0.01,K=4$, it is about 3.94%. Extremely easy or hard tasks may generate little group-relative task signal. Dynamic sampling can focus useful comparisons, but changes the prompt distribution and can waste many generations. Better SFT initialization, task difficulty, reliable partial feedback or exploration are alternatives to test. Keep genuinely difficult evaluation tasks; a curriculum is not permission to remove failures from reporting.
+
+When mixing math, code, dialogue and tool tasks, raw reward magnitudes are not automatically comparable. A code score in $[0,100]$ can dominate a math score in $[0,1]$ before normalization. Track task sampling weights, component reward scales, advantage distributions and gradient norms. Group normalization changes some scaling but does not automatically produce the intended cross-task tradeoff. Keep safety and authorization requirements as explicit checks rather than hiding them in one score.
+
+**Toy chain:** in a mean-centered-only recipe without reward-standard-deviation normalization, a reward version multiplies all math rewards by 100 while keeping KL fixed → the task-gradient scale changes relative to KL → inspect component scales and rescale deliberately → compare reward, KL, capability retention and independent quality. In standardized same-prompt GRPO, common positive reward scaling largely cancels between numerator and standard deviation, apart from stabilization effects; do not predict the same gradient change there. There is no universally correct beta independent of reward units, token/sequence reduction and optimizer.
+
+### A fair experiment measures more than “score after 100 steps”
+
+State the hypothesis before choosing a method: “group-standard-deviation normalization hurts this mixture,” or “our bottleneck is rollout decode.” Fix initialization, data pool, verifier, task budgets and evaluation. Change one factor when feasible; report multiple seeds or uncertainty where affordable. Count **generated tokens, discarded rollouts, verifier cost, learner time and total wall time**, not just accepted updates. Dynamic sampling that discards 70% of generations has paid for those generations.
+
+Evaluate at matched **training and inference budgets**. A policy answering once should not be compared to a baseline given an oracle best-of-64 unless that is the explicit product comparison. Pair tasks across checkpoints and cluster repeated samples by task. For binary paired outcomes, McNemar's test can assess equal pass probabilities, while paired confidence intervals estimate the effect size. Neither substitutes for critical-slice analysis or an agreed practical improvement threshold.
+
+Track capability retention, instruction following, factuality/grounding, appropriate refusal, unnecessary refusal, multilingual behavior and resource cost where relevant. A policy that refuses everything can look safe on harmful-only prompts; include benign requests near the boundary. “Alignment tax” means a measured capability/utility cost from some behavioral change; it is not a necessary fixed loss from every post-training method.
+
+**A release decision:** require a meaningful verified gain or justified cost reduction, no unacceptable critical regression, complete measurements and suitable uncertainty. Use independent human/executable evidence and staged rollout where applicable. Reward-model score alone is a development metric, not a release certificate.
+
+<a id="6-the-alphabet-soup-of-preference-methods"></a>
+
+## Other preference and alignment methods: know what changes
+
+The core interview skill is deriving SFT, DPO and policy-gradient/group methods. For additional names, describe the signal and the changed assumption rather than memorizing a claim that one recipe is always best.
+
+| Method | One-line mechanism | What you should question |
+|---|---|---|
+| **IPO** | Uses an identity-based preference formulation with a finite target for a reference-adjusted preference gap. | Which gap, loss and regularization assumptions are being optimized? It is not simply DPO with probabilities clipped. [Paper](https://arxiv.org/abs/2310.12036). |
+| **KTO** | Learns from individual desirable/undesirable labels rather than requiring a chosen/rejected pair for each prompt. | Label balance, utility/baseline choices and coverage still matter. Unpaired labels do not remove feedback bias. [Paper](https://arxiv.org/abs/2402.01306). |
+| **ORPO** | Combines an SFT term with an odds-ratio preference penalty, without a separate reference model in its objective. | It is a particular combined loss, not a promise that every training recipe can omit its demonstrations or anchor. [Paper](https://arxiv.org/abs/2403.07691). |
+| **SimPO** | Uses length-averaged response log-probability as a reference-free reward with a target preference margin. | Length normalization is an intentional objective change; it is not a neutral replacement inside standard DPO. [Paper](https://arxiv.org/abs/2405.14734). |
+| **Iterative / online DPO** | Collect new responses/preferences from updated policies, then run further preference optimization. | Pair collection and judge changes cost compute and can amplify mistakes. The inner DPO loss need not become an on-policy policy-gradient loss. |
+| **Step-level preference learning** | Compare good/bad next steps under a shared reasoning prefix. | Arbitrarily splitting entire solutions at newlines does not create valid matched step preferences. |
+| **Self-rewarding / self-play approaches** | Use model-generated feedback or comparisons involving policy-generated samples to iterate training. | Self-consistency is not correctness. Shared blind spots can compound without external checks. |
+| **Preference-game approaches** | Model pairwise competition or population preferences more directly than one global scalar utility. | Nontransitive preferences, opponent distribution and equilibrium objectives differ from ordinary reward maximization. |
+
+<a id="8-constitutional-ai-and-rlaif"></a>
+
+**Constitutional AI and RLAIF:** AI feedback can be guided by written principles instead of relying entirely on human labels. Constitutional AI's published recipe includes critique/revision data for supervised learning and AI-generated preferences for reinforcement learning; it is not merely “turn every rewrite into an unquestionable winner.” RLAIF names the AI-feedback source and can appear in different optimization pipelines. Principles and judges still need validation, and a model producing the critique is not proof that the critique is correct. See the [original Constitutional AI paper](https://arxiv.org/abs/2212.08073).
+
+**Adapter-based tuning:** LoRA trains low-rank parameter updates rather than all backbone weights, reducing trainable state. It does not remove rollout KV memory, sequence-length cost or optimizer/reward-design problems. If the frozen reference includes an SFT adapter, disabling the adapter usually gives the base model, not that SFT reference. Preserve the intended reference parameters and test its log-probabilities. Parameter-efficient training and the learning objective are separate choices.
+
+<a id="9-failure-modes-and-how-to-detect-them"></a>
+
+## Debug the cause before changing the algorithm
+
+Read metrics together. Token entropy measures uncertainty in next-token distributions, not the number of correct strategies. KL depends on direction, sampling distribution, units and reduction. Clip fraction depends on the chosen clipping diagnostic. There is no universal healthy KL of “under 10” or failure threshold of “over 30” across all tasks, lengths and estimators.
+
+| Symptom | First hypotheses and discriminating checks | Intervention and verification |
+|---|---|---|
+| Reward rises, independent quality falls | Reward hacking, weak tests, label shortcuts or overoptimization; inspect paired raw outputs and reward components. | Repair/validate the scorer, constrain optimization if warranted, then rerun fresh held-out evaluation. A second correlated reward model is not sufficient proof. |
+| Reward is zero for every rollout | Tasks too hard, wrong answer parser, shifted response boundary or scorer outage. Inspect a known-good fixture end to end. | Fix plumbing first; otherwise change curriculum/initialization/reward informativeness and monitor signal coverage. |
+| All group advantages are zero | Every sibling has the same reward, or rewards were accidentally copied. Inspect raw answer/reward alignment and group IDs. | Correct grouping or obtain useful comparisons; a different learning rate cannot create missing task signal. KL may still update the policy. |
+| KL/ratios jump immediately | Wrong old/reference mapping, tokenizer or sampling convention mismatch, stale data or overly large update. | Compare log-probabilities on a fixed batch before an update; isolate configuration drift, then adjust lag/LR/epochs/regularization as indicated. |
+| Loss becomes NaN | Zero denominators, empty action masks, invalid logits, overflow in exponentiated ratios or numerical precision issues. | Assert finite tensors, inspect reductions, use stable log-softmax/logsigmoid and appropriate precision, then replay the failing minibatch. Arbitrary ratio clamps change the objective. |
+| Entropy/diversity collapses | Genuine concentration on better solutions, or premature shortcut/mode collapse. Check independent success and distinct valid strategies. | Validate the cause before changing exploration, clipping, KL or entropy terms; more random text is not a quality fix. |
+| Answers grow without quality gains | Reward/style bias, verbosity or loss-length weighting, truncation artifacts. Plot success and reward components by length. | Audit the scorer and reduction; test justified budget/shaping changes at matched evaluation budgets. |
+| Correct answers are consistently shortened or unfinished | Length penalty is too strong or truncation is treated incorrectly. Inspect stop reasons, reward gates and budget curves. | Repair the incentive/ending treatment; rerun difficult tasks and check useful completion, not only shorter latency. |
+| Learner GPUs idle | Sampler, sandbox or verifier is the bottleneck, not necessarily training kernels. Time each queue and stage. | Reallocate resources/batch compatible work with backpressure; check accepted useful rollouts per GPU-hour. |
+| GPU out-of-memory | Sampler KV cache versus learner activations/parameters/optimizer have different causes. Inspect which process and memory term peaks. | For sampling reduce cache pressure/concurrency or shard; for learning consider microbatching, activation checkpointing or state sharding. Verify equal effective objective/budget. |
+| Results depend on run order | Leaked task state, changing references or stale/corrupted caches. Compare fresh isolated runs and version manifests. | Reset environment/state scope, correct keys and regrade affected data; quantify whether training already consumed bad signals. |
+
+**A real debugging story** should identify the decision affected, the evidence that separated hypotheses, the root cause, the repair and the verification. Do not present one of these toy examples as your own experience.
+
+<a id="15-the-12-most-asked-alignment-interview-questions"></a>
+
+## Interview rehearsal: answer, then handle the follow-up
+
+These are short answers to practice after understanding the worked sections. When interrupted, connect the question to the appropriate tensor, equation or system invariant.
+
+### Screening questions and the first technical follow-up
+
+**1. What is a rollout?** One sampled task attempt with actions, observations and an ending reason; in text-only RL it may be one completion, while an agent rollout can include tool turns. Store behavior probabilities, masks, versions and reward metadata. **Follow-up:** a rollout is data collection, not a gradient step.
+
+**2. How do you design a math reward?** Declare answer type, canonicalization, precision, units and validity. Start with trusted correctness feedback; test equivalent and malformed answers. **Follow-up:** $2/3$ and $4/6$ are equal numerically, but a correct final number does not verify a proof.
+
+**3. How do you design a coding reward?** Declare interface, tests, constraints and resource budgets; grade in isolation through a trusted channel. Track pass fraction diagnostically but distinguish it from all-tests success. **Follow-up:** infrastructure errors do not automatically become wrong-code rewards.
+
+**4. Is a rollout the chain of thought?** No. It is the recorded interaction; it can include internal/generated reasoning where available, tool actions, observations and an answer. Training on a rationale does not establish that it faithfully explains the model's internal causal process.
+
+**5. What is the difference between reward and advantage?** Reward is feedback; advantage compares return with a baseline. A successful sample can have zero or negative advantage relative to a high baseline. **Follow-up:** group baselines are prompt-relative; they are not labels of absolute correctness.
+
+**6. Why can you train with a non-differentiable verifier?** The score-function gradient differentiates policy log-probabilities, weighted by detached feedback. We do not backpropagate through unit tests or sampled token IDs. **Follow-up:** describe the sign of the update in the tiny four-answer example.
+
+### Objectives, gradients and coding details
+
+**7. Derive DPO in one minute.** Solve the KL-regularized reward optimum, rearrange reward as a reference-adjusted log-probability plus a prompt constant, and substitute into Bradley–Terry. The shared prompt constant cancels. **Follow-up:** name the assumptions and explain why it does not guarantee perfect learning from finite biased pairs.
+
+**8. Why are old and reference different?** Old supplies the behavior probability for the rollout's likelihood ratio. Reference supplies an anchor or comparison term. **Follow-up:** refreshing old after each batch does not impose fixed-reference KL regularization.
+
+**9. Does PPO enforce a maximum 20% probability change?** No. It flattens parts of the sampled surrogate in the favorable direction. The negative-advantage case and shared parameters matter. **Follow-up:** calculate the surrogate for ratio 1.5 with advantages +1 and −1.
+
+**10. Can you use an entire answer's reward for each token?** Yes as one policy-gradient estimator, but it gives coarse credit and does not prove every token caused success. **Follow-up:** compare sequence-summed gradients with response-normalized loss; the weighting changes.
+
+**11. Why a critic in PPO, and why not in GRPO?** PPO commonly learns state values to reduce variance and construct GAE. GRPO uses same-prompt samples for a relative baseline. **Follow-up:** a critic costs training; groups cost additional generations and need informative comparisons.
+
+**12. What happens when every GRPO reward is 1?** Centered task advantages are zero; this batch provides no group-relative task gradient. A separate KL/entropy term can still act. **Follow-up:** do not confuse zero variance with exploding advantages.
+
+**13. Why does dividing by group standard deviation matter?** It changes prompt weighting and can elevate tiny noisy differences. **Follow-up:** state population versus sample standard deviation and contrast it with reward-centering alone.
+
+**14. Where do you detach?** Old/behavior probabilities, fixed reference targets and sampled advantages/returns do not receive actor gradients. Current policy probabilities do. Critic training has its own target convention. **Follow-up:** use a gradient assertion to catch accidental reference or padded-token gradients.
+
+**15. How do you handle a time limit?** Distinguish true terminal task-budget failure from collection truncation in a continuing task. Only the latter has a meaningful value bootstrap. **Follow-up:** use the final pre-reset observation and stop the GAE trace before the next episode.
+
+**16. What does beta do?** In a reward-minus-beta-KL objective, it scales the cost of movement relative to reward units. In DPO it also enters the logistic loss and affects gradients. **Follow-up:** avoid importing one universal learning-rate intuition between objectives or reward scales.
+
+**17. Can DPO lower the chosen answer's probability?** Yes; it can improve the reference-adjusted chosen/rejected gap while both absolute probabilities fall. **Follow-up:** consider adding or mixing an appropriate likelihood objective only if that serves the intended behavior, and evaluate it.
+
+**18. Does an average log-ratio equal KL?** Only under the correct sampling distribution and estimator convention. One sampled log-ratio can be negative; the full KL is nonnegative. **Follow-up:** old-policy contexts/samples and current-policy expectations are different.
+
+### Research judgment and system design
+
+**19. What if RLVR reward rises but code generalization does not?** Check weak or leaked tests, reward tampering, sample selection and train/eval overlap before optimizer tweaks. **Follow-up:** use new problem families, trusted graders and budget-matched independent evaluation.
+
+**20. Is process reward always better?** No. It can provide earlier feedback but introduces step-label cost, aggregation incentives and grader errors. **Follow-up:** distinguish faithful reasoning, locally valid steps and globally useful plans.
+
+**21. How many rollouts per prompt?** Choose based on success probability, useful comparison rate, sample diversity and total cost. More samples can improve relative estimates but reduce prompt coverage under a fixed budget. **Follow-up:** count discarded generations and run a budget-matched ablation rather than naming one universal $K$.
+
+**22. Can a small model learn from a stronger one?** Distillation or rejection-sampling SFT can transfer useful outputs/distributions, but the student may inherit errors and lose diversity. **Follow-up:** independent student task performance and serving cost matter more than imitation loss.
+
+**23. How do you choose DPO versus RL?** Start from available signals, sampling/verification costs, initial model success and environment interaction needs. Fixed preference data favors simpler offline baselines; verifiable interactive tasks can favor online exploration. **Follow-up:** compare under the same budget; neither is inherently superior on every task.
+
+**24. What do you do if the judge is unreliable?** Audit against independent labels/outcomes, inspect ambiguity and slices, and improve the task/rubric before optimizing it harder. **Follow-up:** cheap-judge routing is an evaluated risk–coverage policy, not “95% agreement means replace 95%.”
+
+**25. How do you prevent catastrophic forgetting?** Measure broad capability retention; consider representative data mixtures, suitable regularization or training limits. **Follow-up:** KL discourages drift but cannot guarantee preservation of every rare capability.
+
+**26. What causes rollout staleness?** The learner advances while samplers or queues still produce/use older trajectories. Track actual behavior versions and probabilities. **Follow-up:** ratios and clipping do not restore missing support or arbitrary off-policy state coverage.
+
+**27. What should survive a crash?** Training state plus data position, versions, rollout identities and outstanding tool operations. **Follow-up:** model weights alone are not a faithful training checkpoint, and local sandbox reset does not undo external writes.
+
+**28. What ablation would you run first?** State a concrete hypothesis from the symptoms—masking, reward reliability, group normalization, stale lag or bottleneck—and isolate it against a simple baseline. **Follow-up:** report effect uncertainty, compute and negative findings as well as the best run.
+
+<a id="16-recommended-drill-plan"></a>
+
+## Practice plan: turn recognition into delivery
+
+**Pass 1 — explain.** Close the page and define rollout, reward, return, advantage, old policy and reference policy. Use the same budget-calculator or $3x+2=11$ example throughout. If you cannot explain the action mask without saying “just mask it,” revisit the rollout fixture.
+
+**Pass 2 — derive and code.** Reproduce response-only log-probabilities; derive the DPO cancellation; calculate PPO's three clipping examples; derive $[1,1,-1,-1]$ from binary group rewards. Implement the math verifier and list three attacks it rejects. Run the coding example and explain why the hardcoded candidate receives 0 despite passing some tests.
+
+**Pass 3 — diagnose.** Have a partner choose a symptom from the debugging table. Give two competing causes, one discriminating measurement and the invariant your fix must preserve. “Tune beta” is not enough unless the evidence implicates the reward/KL balance.
+
+**A 45-minute mock:** 5 minutes defining post-training and a rollout; 10 designing math/code rewards; 10 deriving DPO or policy gradients; 10 coding masking/group advantages; 10 debugging and defending an experiment. Ask the interviewer to change one constraint: the verifier is noisy, every group fails, tool calls mutate state, rollout data are stale or the compute budget is halved.
+
+### Final memory card
+
+- **Rollout:** one recorded sampled interaction, with behavior version and action masks.
+- **Reward design:** spec → verify → score → attack → audit.
+- **Gradient:** current log-probability times a detached better-than-baseline signal.
+- **PPO:** compare to old; clip incentives; do not claim a hard probability bound.
+- **GRPO:** compare siblings; handle zero signal and state normalization/reduction choices.
+- **DPO:** reference-adjusted preference gap; same-prompt constants cancel.
+- **Evaluation:** independent tasks, trustworthy scoring, uncertainty and matched budgets.
+- **Systems:** separate sampling, scoring and learning; preserve identities, versions and recovery semantics.
+
+The most convincing answer connects a tensor or equation to a concrete outcome and a test. Practicing that connection is more valuable than memorizing a longer list of optimizer names.
+
+
+<a id="17-further-reading"></a>
+
+## Primary references and implementation reading
+
+The explanations and toy exercises are self-contained. These sources support the method definitions; implementation documentation can change, so pin the version of any trainer you actually use.
+
+- [InstructGPT](https://arxiv.org/abs/2203.02155): demonstrations, preference reward modeling and policy optimization.
+- [PPO](https://arxiv.org/abs/1707.06347), [GAE](https://arxiv.org/abs/1506.02438), and [DPO](https://arxiv.org/abs/2305.18290): core objectives and derivations.
+- [DeepSeekMath](https://arxiv.org/abs/2402.03300), [DeepSeek-R1](https://arxiv.org/abs/2501.12948), and [RLOO](https://arxiv.org/abs/2402.14740): published reasoning and critic-free/group training recipes.
+- [DAPO](https://arxiv.org/abs/2503.14476) and [Dr. GRPO](https://arxiv.org/abs/2503.20783): particular clipping, sampling and normalization changes.
+- [Let's Verify Step by Step](https://arxiv.org/abs/2305.20050), [HumanEval](https://arxiv.org/abs/2107.03374), and [reward tampering](https://www.anthropic.com/research/reward-tampering): scoring and evaluation concerns.
+- [TRL GRPO documentation](https://huggingface.co/docs/trl/grpo_trainer), [vLLM prefix caching](https://docs.vllm.ai/en/latest/features/automatic_prefix_caching/), and [time-limit handling](https://gymnasium.farama.org/tutorials/gymnasium_basics/handling_time_limits/): implementation details to verify against the selected runtime.
