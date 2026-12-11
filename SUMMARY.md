@@ -568,6 +568,7 @@
 # 66 Frontier Alignment Rl
 
 - [66_frontier_alignment_rl](66_frontier_alignment_rl/README.md)
+  - [Post Training Rl Interview Guide](66_frontier_alignment_rl/POST_TRAINING_RL_INTERVIEW_GUIDE.md)
   - [Reasoning Models Deep Dive](66_frontier_alignment_rl/REASONING_MODELS_DEEP_DIVE.md)
   - [Rlvr Deep Dive](66_frontier_alignment_rl/RLVR_DEEP_DIVE.md)
   - [Interview Grill](66_frontier_alignment_rl/INTERVIEW_GRILL.md)
