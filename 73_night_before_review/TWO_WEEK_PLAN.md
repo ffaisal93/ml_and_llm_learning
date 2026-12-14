@@ -153,14 +153,12 @@ This is the highest-value day of the fortnight for an LLM role.
 Give it your best hours.
 
 **Read.** Start with the [Transformers deep dive](../04_transformers/TRANSFORMERS_DEEP_DIVE.md) for the block structure end to end.
-Then read the [Attention deep dive](../05_attention_mechanisms/ATTENTION_DEEP_DIVE.md) for the mechanism itself.
-Then read [Causal attention in detail](../05_attention_mechanisms/causal_attention_detailed.md) and [Attention complexity](../05_attention_mechanisms/attention_complexity.md), which is the cost argument every serving question later depends on.
-If time allows, read [Advanced attention mechanisms](../05_attention_mechanisms/advanced_attention_mechanisms.md) for multi-query and grouped-query attention.
+Then work through the [single-page attention guide](../05_attention_mechanisms/README.md): the weighted lookup, causal mask, head layout, cache, and memory/compute tradeoffs build on each other. Its reusable PyTorch class covers MHA, MQA and GQA, including cached chunks.
 
 **Practise.** Write scaled dot-product attention from a blank file, in PyTorch, with the causal mask, and no reference open.
 Then wrap it into multi-head attention with the reshape and the output projection.
 Then add the feed-forward block, the residual connections and the normalisation, so you have a whole transformer block.
-Check against [attention.py](../04_transformers/attention_py.md) and [causal_attention_code.py](../05_attention_mechanisms/causal_attention_code_py.md).
+Check against [attention.py](../04_transformers/attention_py.md) and [the cached attention boilerplate](../05_attention_mechanisms/README.md#boilerplate).
 Do this twice.
 The second attempt is the one that sticks.
 

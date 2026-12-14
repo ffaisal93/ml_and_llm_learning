@@ -54,3 +54,12 @@ min-rule-thickness = -1
 max-size = "infinity"
 max-expand = 1000
 trust = false
+
+[output.html.redirect]
+"/05_attention_mechanisms/ATTENTION_DEEP_DIVE.html" = "index.html#basics"
+"/05_attention_mechanisms/INTERVIEW_GRILL.html" = "index.html#questions"
+"/05_attention_mechanisms/advanced_attention_mechanisms.html" = "index.html#kv-sharing"
+"/05_attention_mechanisms/attention_complexity.html" = "index.html#complexity"
+"/05_attention_mechanisms/causal_attention_detailed.html" = "index.html#causal"
+"/05_attention_mechanisms/advanced_attention_code_py.html" = "index.html#boilerplate"
+"/05_attention_mechanisms/causal_attention_code_py.html" = "index.html#boilerplate"

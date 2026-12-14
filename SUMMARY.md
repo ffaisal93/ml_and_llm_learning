@@ -50,14 +50,7 @@
 
 # 5 Attention Mechanisms
 
-- [05_attention_mechanisms](05_attention_mechanisms/README.md)
-  - [Attention Deep Dive](05_attention_mechanisms/ATTENTION_DEEP_DIVE.md)
-  - [Interview Grill](05_attention_mechanisms/INTERVIEW_GRILL.md)
-  - [Advanced Attention Mechanisms](05_attention_mechanisms/advanced_attention_mechanisms.md)
-  - [Attention Complexity](05_attention_mechanisms/attention_complexity.md)
-  - [Causal Attention Detailed](05_attention_mechanisms/causal_attention_detailed.md)
-  - [advanced_attention_code.py](05_attention_mechanisms/advanced_attention_code_py.md)
-  - [causal_attention_code.py](05_attention_mechanisms/causal_attention_code_py.md)
+- [05 Attention Mechanisms — One Complete Guide](05_attention_mechanisms/README.md)
 
 # 6 Llm Inference
 

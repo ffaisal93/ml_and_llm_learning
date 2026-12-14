@@ -58,7 +58,7 @@ The art is: pick the technique that addresses the *current* bottleneck without c
 
 **Hook.** "Tile Q/K/V into SRAM; store softmax norm factors not softmax outputs; recompute on backward."
 
-**Deep dive.** See [`05_attention_mechanisms/ATTENTION_DEEP_DIVE.md`](../05_attention_mechanisms/ATTENTION_DEEP_DIVE.md).
+**Deep dive.** See [`05_attention_mechanisms/README.md#basics`](../05_attention_mechanisms/README.md#basics).
 
 > **Saying it out loud.** FlashAttention is a memory-movement trick, not a math trick — and that's the part people get wrong. The output is bit-for-bit the same attention you'd get otherwise; it does not reduce FLOPs and it doesn't approximate anything. What it does is stop writing the giant n-by-n attention matrix out to HBM: it walks Q, K and V in tiles that fit in on-chip SRAM, keeps a running max and a running sum so softmax can be done in one pass, and on the backward pass it recomputes the tile instead of reading it back. The reason that's a win is that HBM is roughly an order of magnitude slower than SRAM, so trading a little extra arithmetic for a lot less traffic buys you two to four times the wall-clock speed and turns memory from quadratic in sequence length into linear.
 
@@ -74,7 +74,7 @@ The art is: pick the technique that addresses the *current* bottleneck without c
 
 **Hook.** "Share K/V across heads (MQA), groups (GQA), or via low-rank latent (MLA) — KV cache shrinks proportionally."
 
-**Deep dive.** [`05_attention_mechanisms/ATTENTION_DEEP_DIVE.md`](../05_attention_mechanisms/ATTENTION_DEEP_DIVE.md), [`06_llm_inference/LLM_INFERENCE_DEEP_DIVE.md`](../06_llm_inference/LLM_INFERENCE_DEEP_DIVE.md).
+**Deep dive.** [`05_attention_mechanisms/README.md#basics`](../05_attention_mechanisms/README.md#basics), [`06_llm_inference/LLM_INFERENCE_DEEP_DIVE.md`](../06_llm_inference/LLM_INFERENCE_DEEP_DIVE.md).
 
 > **Saying it out loud.** GQA exists because the KV cache, not the weights, is what fills your GPU at long context. Every query head having its own key and value head is redundant, so the fix is to let several query heads share one KV head — MQA takes that to the extreme with a single shared KV head, and GQA sits in the middle. In a 32-head model with 8 KV heads you cut the cache by 4x and basically nobody can measure the quality loss, which is why Llama 3 and Qwen 2.5 both ship it. MQA's the cautionary tale: it saves the most memory but it measurably degrades on hard reasoning tasks, so the tradeoff is cache size against head diversity, and 8 groups is where the industry settled.
 
@@ -469,8 +469,8 @@ Where each topic is covered in detail elsewhere in this repo:
 
 | Topic | Detailed file |
 |---|---|
-| Flash Attention | [`05_attention_mechanisms/ATTENTION_DEEP_DIVE.md`](../05_attention_mechanisms/ATTENTION_DEEP_DIVE.md) |
-| MQA / GQA / MLA | [`05_attention_mechanisms/ATTENTION_DEEP_DIVE.md`](../05_attention_mechanisms/ATTENTION_DEEP_DIVE.md) |
+| Flash Attention | [`05_attention_mechanisms/README.md#basics`](../05_attention_mechanisms/README.md#basics) |
+| MQA / GQA / MLA | [`05_attention_mechanisms/README.md#basics`](../05_attention_mechanisms/README.md#basics) |
 | Activation checkpointing | `62_frontier_training_playbook/` |
 | Efficient transformers / SSMs | [`42_state_space_models/SSM_DEEP_DIVE.md`](../42_state_space_models/SSM_DEEP_DIVE.md) |
 | KV cache | [`06_llm_inference/LLM_INFERENCE_DEEP_DIVE.md`](../06_llm_inference/LLM_INFERENCE_DEEP_DIVE.md) |

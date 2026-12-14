@@ -5983,7 +5983,7 @@ The $n^2$ comes from the fact that attention compares every token to every other
 - Doesn't store full attention matrix
 - Memory efficient
 
-**See [`05_attention_mechanisms/attention_complexity.md`](../05_attention_mechanisms/attention_complexity.md) for complete analysis!**
+**See [`05_attention_mechanisms/README.md#complexity`](../05_attention_mechanisms/README.md#complexity) for complete analysis!**
 
 **Getting the accounting exactly right.**
 
@@ -6020,7 +6020,7 @@ Total $O(n^{2}d + nd^{2})$. Which term dominates is just the ratio $n/d$, and th
 
 See [`04_transformers/gpt_complete.py`](../04_transformers/gpt_complete_py.md) for complete GPT implementation!
 See [`04_transformers/gpt_training_decoding.md`](../04_transformers/gpt_training_decoding.md) for training and decoding details!
-See [`05_attention_mechanisms/attention_complexity.md`](../05_attention_mechanisms/attention_complexity.md) for complexity analysis!
+See [`05_attention_mechanisms/README.md#complexity`](../05_attention_mechanisms/README.md#complexity) for complexity analysis!
 
 ---
 
@@ -7592,7 +7592,7 @@ Note that `np.tril` produces a *keep* mask: 1 means allowed. PyTorch's `torch.tr
 
 Use a large negative finite number (or `-torch.inf` with care) rather than computing `exp` of a genuine `-inf` inside an unstable softmax. If an entire row is masked — which happens with padded sequences where a query position has no valid keys — `softmax` over all $-\infty$ produces `NaN`, and the `NaN` then propagates through the whole batch. This is a real production bug, not a theoretical one.
 
-**See [`05_attention_mechanisms/causal_attention_detailed.md`](../05_attention_mechanisms/causal_attention_detailed.md) for complete explanation!**
+**See [`05_attention_mechanisms/README.md#causal`](../05_attention_mechanisms/README.md#causal) for complete explanation!**
 
 **Follow-up:** *Why is the mask usually a registered buffer, not a parameter?* Because it is fixed, has no gradient, and depends only on the maximum sequence length. Registering it as a buffer means it moves to the GPU with `.to(device)` and is built once rather than reallocated every forward pass.
 
@@ -7791,8 +7791,8 @@ Row $i$ of the attention matrix has $i+1$ non-zero entries, so the number of liv
 
 ---
 
-See [`05_attention_mechanisms/causal_attention_detailed.md`](../05_attention_mechanisms/causal_attention_detailed.md) for complete theory!
-See [`05_attention_mechanisms/causal_attention_code.py`](../05_attention_mechanisms/causal_attention_code_py.md) for visualization!
+See [`05_attention_mechanisms/README.md#causal`](../05_attention_mechanisms/README.md#causal) for complete theory!
+See [attention boilerplate](../05_attention_mechanisms/README.md#boilerplate) for visualization!
 
 ---
 
@@ -8073,7 +8073,7 @@ With `block_size = 16`, a 25-token sequence occupies $\lceil 25/16 \rceil = 2$ b
 
 Attention can no longer be one contiguous `Q @ K.T`; the kernel must gather K and V through the block table, which is why PagedAttention is a custom CUDA kernel rather than a memory-allocator change. There is a small per-token indirection cost, repaid many times over by the higher batch size the saved memory allows — vLLM reported 2-4x throughput over the then-current systems at the same latency.
 
-**See [`05_attention_mechanisms/advanced_attention_mechanisms.md`](../05_attention_mechanisms/advanced_attention_mechanisms.md) for complete details!**
+**See [`05_attention_mechanisms/README.md#kv-sharing`](../05_attention_mechanisms/README.md#kv-sharing) for complete details!**
 
 > **Note on currency (2026).** Paged KV cache is now standard across serving stacks rather than a vLLM-specific feature, and it is routinely combined with prefix caching, chunked prefill, continuous batching, and KV quantization. Specific throughput multipliers from the 2023 paper are baselines against 2023 systems — quote them as historical, not as current speedups.
 
@@ -8176,8 +8176,8 @@ The table's suggestion that MHA is for training is a bit misleading. GQA is used
 
 ---
 
-See [`05_attention_mechanisms/advanced_attention_mechanisms.md`](../05_attention_mechanisms/advanced_attention_mechanisms.md) for complete theory!
-See [`05_attention_mechanisms/advanced_attention_code.py`](../05_attention_mechanisms/advanced_attention_code_py.md) for complete code!
+See [`05_attention_mechanisms/README.md#kv-sharing`](../05_attention_mechanisms/README.md#kv-sharing) for complete theory!
+See [attention boilerplate](../05_attention_mechanisms/README.md#boilerplate) for complete code!
 
 ---
 
