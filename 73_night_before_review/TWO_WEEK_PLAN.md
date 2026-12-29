@@ -149,7 +149,7 @@ Pick one scenario problem you failed and explain the trap in it aloud.
 
 **Workbook.** [Transformers and attention](../77_two_week_workbook/05_transformers.md) — the equations, the code to type from memory, and the questions with a spoken answer for each. Work the page before you open anything else.
 
-**Fundamentals route.** Read sections 1–5 of [LLM systems fundamentals](../77_two_week_workbook/41_llm_systems_fundamentals.md): follow a token through the layer, reconstruct attention shapes, explain why only KV is cached, and run the full-versus-cached example. Continue the cost and serving sections on Day 7.
+**Interview practice.** Read questions 1–9 of [LLM systems: questions and follow-ups](../77_two_week_workbook/41_llm_systems_fundamentals.md). Say each short answer aloud, explain its one example, then try the follow-ups before reading their answers. Focus on the transformer block, attention, why K/V are cached and how the cache grows. Continue questions 10–25 on Day 7.
 
 This is the highest-value day of the fortnight for an LLM role.
 Give it your best hours.
@@ -177,7 +177,7 @@ What does grouped-query attention trade away, and what does it buy?
 
 **Workbook.** [Tokenization and positional embeddings](../77_two_week_workbook/06_tokenization_positional.md) and [LLM training and alignment](../77_two_week_workbook/07_llm_training.md) — the equations, the code to type from memory, and the questions with a spoken answer for each. Work the page before you open anything else.
 
-**Fundamentals route.** Use [RL for LLMs: rollouts, rewards and policy updates](../77_two_week_workbook/42_rl_fundamentals.md) for one coherent preparation pass. Work the calculator reward example, compute returns and advantages, then run the GAE and clipped-policy-loss examples. Explain the PPO/GRPO/DPO tradeoffs before opening longer references.
+**Interview practice.** Use [RL for LLMs: questions and follow-ups](../77_two_week_workbook/42_rl_fundamentals.md). Each question has a short answer, one example and answered follow-ups. Start with rollouts and math/coding rewards, then explain returns, advantages, PPO/GAE, GRPO and DPO. Finish with the two-minute spoken answer; use longer references when you need implementation depth.
 
 Weekend. This is a long day, so plan three blocks with breaks.
 
@@ -205,7 +205,7 @@ How many parameters does LoRA train at rank eight on a 4096-wide layer, and why 
 
 **Workbook.** [LLM inference and serving](../77_two_week_workbook/08_inference_serving.md) — the equations, the code to type from memory, and the questions with a spoken answer for each. Work the page before you open anything else.
 
-**Fundamentals route.** Continue sections 6–15 of [LLM systems fundamentals](../77_two_week_workbook/41_llm_systems_fundamentals.md). Derive FLOPs from matrix shapes, size KV, explain the roofline example, then work through paging, batching and quantization. Its focused practice pass is the core exercise; use the references below for extra depth.
+**Interview practice.** Continue questions 10–25 of [LLM systems: questions and follow-ups](../77_two_week_workbook/41_llm_systems_fundamentals.md). Work the small FLOP and cache calculations, then explain bandwidth, batching, paging and quantization using the examples. Finish with the two-minute spoken answer; use the references below for full code and extra depth.
 
 Weekend. Long day again. This day brings in the serving book.
 
@@ -282,7 +282,7 @@ When does a multi-agent design pay for its coordination cost?
 
 **Workbook.** [Evaluating LLM and agent systems](../77_two_week_workbook/11_agent_evaluation.md) — the equations, the code to type from memory, and the questions with a spoken answer for each. Work the page before you open anything else.
 
-**Interview practice.** Use [Agent evaluation: questions and follow-ups](../77_two_week_workbook/43_agentic_eval_fundamentals.md). Read the short answer to each question, explain its one example, then answer the follow-up before looking at the response. Start with questions 1–5, 8–9, 11–12 and 17–18; continue with the rest on a second pass. Finish by delivering the page's two-minute answer aloud. Use [RL fundamentals](../77_two_week_workbook/42_rl_fundamentals.md) for deeper training equations.
+**Interview practice.** Use [Agent evaluation: questions and follow-ups](../77_two_week_workbook/43_agentic_eval_fundamentals.md). Read the short answer to each question, explain its one example, then answer the follow-up before looking at the response. Start with questions 1–5, 8–9, 11–12 and 17–18; continue with the rest on a second pass. Finish by delivering the page's two-minute answer aloud. Use [RL interview practice](../77_two_week_workbook/42_rl_fundamentals.md) to connect evaluation outcomes to training rewards.
 
 
 **Read.** Start with the [Evaluation frameworks deep dive](https://fahimfaisal.info/agentic-ai-evaluation-guide/02_evaluation_frameworks/EVALUATION_FRAMEWORKS_DEEP_DIVE.html) for how to structure an eval at all.

@@ -14,8 +14,8 @@ evening is the rest of [topic 73](../73_night_before_review/README.md).
 
 These three single-page chapters build each topic from a concrete example instead of assuming you already know the mechanism. Each includes worked calculations, runnable code, failure analysis, answered follow-ups and a focused practice pass.
 
-- [LLM systems fundamentals: from token math to serving](41_llm_systems_fundamentals.md): transformer matrix operations, why KV is cached, prefill/decode FLOPs, cache sizing, roofline reasoning, vLLM, paging, batching and quantization. Use on Days 5 and 7.
-- [Reinforcement learning for LLMs](42_rl_fundamentals.md): rollouts, math/coding rewards, returns and advantages, PPO/GAE, GRPO, DPO, tool-action masks and training failures. Use on Day 6.
+- [LLM systems: interview questions and follow-ups](41_llm_systems_fundamentals.md): 25 questions with short answers, one example each and answered follow-ups. Covers transformer computations, KV caching, prefill/decode, FLOPs, bandwidth, batching, paging and quantization. Use on Days 5 and 7.
+- [RL for LLMs: interview questions and follow-ups](42_rl_fundamentals.md): 20 questions with short answers, one example each and answered follow-ups. Covers rollouts, math/coding rewards, returns, advantages, PPO/GRPO/DPO, action masks and training failures. Use on Day 6.
 - [Agent evaluation: interview questions and follow-ups](43_agentic_eval_fundamentals.md): 24 interview questions, each with a short spoken answer, one concrete example and answered follow-ups. Covers task success, judges, RAG, statistics, recovery, training and deployment. Use on Day 10.
 
 ## Evaluation-role interview practice

@@ -1,284 +1,207 @@
-# Reinforcement learning for LLMs: from one attempt to a reliable update
+# Reinforcement learning for LLMs: interview questions, examples and follow-ups
 
-An LLM may know how to produce a correct answer without producing it reliably. Reinforcement learning changes the model's probabilities using feedback on its own attempts. The useful interview question is therefore: **what did the model try, how was it scored, and why should this update improve future attempts?**
+Each question has an answer you can say aloud, one concrete example, and an answered follow-up. Start with the answer, then use the example when the interviewer asks how it works. All numbers are toy examples.
 
-We will follow one running example: an assistant solves a small arithmetic problem, optionally calls a calculator, then submits an answer. That gives us enough structure to explain both response-level training and multi-turn agents. All counts, rewards and probabilities below are illustrative. The two PyTorch examples are small CPU exercises; neither executes generated programs or implements a production trainer.
+For a first pass, read questions **1–4, 7–12 and 16–20**. Our running task is an assistant answering arithmetic questions, sometimes using a calculator. The same learning principles extend to coding and tool-using agents.
 
-## 1. Start with an attempt, not an algorithm name
+## 1. What does reinforcement learning change in an LLM?
 
-Suppose the request is “What is 17 times 23?” One attempt might contain a calculator call, the observation `391`, and a final answer. Another attempt might answer `381` directly. A **rollout** records one sampled interaction: its inputs, model actions, external observations, rewards and ending reason. Collecting a rollout is data collection; updating model weights is a separate operation.
+**Answer.** It changes the probabilities of the model's actions using feedback on its own sampled attempts. A reward tells us how an attempt performed, and an update makes better-than-expected choices more likely. This differs from simply asking the unchanged model to try again.
 
-The policy $\pi_\theta(a\mid h)$ is the model's probability of action $a$ given history $h$, with trainable parameters $\theta$. In a text-only model, an action can be one generated token. In an agent, a tool call consists of generated tokens interpreted by a tool interface. The tool result is an observation supplied by the environment.
+**Example.** The model answers “17 times 23” correctly on 4 of 10 attempts. Training scores its attempts and updates its weights; we then test fresh attempts to see whether correctness improves. Generating 10 answers and selecting the correct one without an update is search, not reinforcement learning.
 
-A trajectory can be written
+**Follow-up: Is RLHF an alternative to PPO?** They name different things. RLHF describes learning from human feedback; PPO is one optimization approach. Verifiable-reward RL instead uses checkable outcomes and can also use PPO-style updates.
 
-$$
-\tau=(h_0,a_0,r_0,h_1,a_1,r_1,\ldots,h_T).
-$$
+<a id="1-start-with-an-attempt-not-an-algorithm-name"></a>
 
-Here $T$ is the number of action transitions, $h_t$ is the information available before action $a_t$, and $r_t$ is feedback associated with that transition. Some trajectories receive reward only at the end. Others receive intermediate costs or checks.
+## 2. What is a rollout, policy and trajectory?
 
-A Markov decision process (MDP) describes transitions using a state containing everything relevant to future dynamics. A transcript is often only an observation of a richer environment: tool state, hidden documents or remote systems may matter. Using history as policy input is useful without pretending that the latest message alone is a fully observed Markov state. A tool that changes a database also changes the future task, whereas a text-only completion leaves the external world unchanged.
+**Answer.** A policy is the distribution over actions given what the model has seen. A rollout is one sampled attempt; its trajectory records actions, observations, rewards and how the attempt ended. In text generation an action is commonly a token; an agent's generated tool-call tokens also choose actions.
 
-**Say it aloud:** “A rollout is a sampled attempt with enough information to reconstruct what the policy saw and chose. For an agent that includes tool observations and stop reasons. Before choosing PPO or GRPO, I would define the action space, reward contract and environment boundaries.”
+**Example.** The assistant requests `multiply(17, 23)`, observes `391`, and submits “391.” The rollout contains the prompt, generated call, calculator result and final answer. The calculator result is an observation, not a token choice made by the assistant.
 
-## 2. Design a reward that actually describes success
+**Follow-up: Is the latest message the full state?** Not necessarily. In a Markov decision process (MDP), the state contains the information needed to determine future transition probabilities. Hidden tool state may matter, so an agent often conditions on a history of observations rather than a fully observed state.
 
-For the arithmetic request, a trusted exact checker can give reward 1 when the final submitted value is 391 and 0 otherwise. Parsing the designated final field is safer and clearer than checking whether the string `391` appears anywhere: “391 is wrong; use 381” contains that substring but is not a correct submission. Equivalent rational representations should be accepted when the task permits them; approximate numerical answers require an explicit tolerance and units policy.
+<a id="2-design-a-reward-that-actually-describes-success"></a>
 
-For a coding task, success might mean passing all required tests within a declared time and memory budget. Keep compile errors, pass fraction and runtime as useful diagnostics. A program passing three easy tests out of ten has not necessarily solved 30% of the intended problem. If partial credit is used for training, evaluate complete task success independently. Run untrusted code in an isolated worker with a trusted result channel; a candidate printing “all tests passed” is not verification.
+## 3. How would you design a math reward?
 
-A reward and a verifier are different things. The verifier collects evidence; the reward maps that evidence to the training signal. If the verifier worker crashes, correctness is unknown. Giving zero creates a false label, while silently dropping failures can bias the sample toward short, easy-to-grade answers. Preserve the rollout and recover or exclude measurements under a predefined protocol.
+**Answer.** I would specify the answer type, valid output format, units and precision before writing the checker. I would start with trusted correctness feedback and test equivalent answers as well as plausible wrong answers. A correct final number verifies that outcome; it does not verify every reasoning step.
 
-Now add a calculator cost. An illustrative outcome-based reward is
+**Example.** For an exact-answer task expecting $2/3$, a rational parser accepts `4/6` and rejects `0.6667`. A substring check would be unreliable because a response can mention the right number while submitting something else.
 
-$$
-R=\mathbb1[\text{correct final answer}]-0.05\,n_{\mathrm{calls}},
-$$
+**Follow-up: What about approximate answers?** Declare an absolute/relative tolerance and reject non-finite values. Changing the tolerance after seeing the candidate's results changes the benchmark contract.
 
-where $n_{\mathrm{calls}}$ counts tool calls. Correct with one call earns 0.95; correct without tools earns 1; wrong without tools earns 0. This creates an intended incentive to avoid unnecessary calls, but an excessive penalty can encourage cheap guessing. If direct answering succeeds only 40% of the time, expected reward is 0.40. If one calculator call succeeds 95% of the time, expected reward is $0.95-0.05=0.90$, so the tool is worthwhile in this simplified comparison.
+**Follow-up: Would you reward neat formatting?** Only if it is required or useful. Keep its contribution bounded or gated so attractive formatting cannot make a wrong answer outrank a correct one.
 
-Do not hide safety constraints inside a negotiable average if they must never be violated. Enforce authorization at the tool boundary and track prohibited actions separately. A high correctness reward cannot grant permission to read a private account.
+## 4. How would you design a coding reward?
 
-## 3. Reward, return, value and advantage answer different questions
+**Answer.** I would define the interface, permitted behavior and resource budget, then run diverse trusted tests in isolation. All-tests-pass can supply the task reward, while pass fraction, compilation errors and runtime help diagnose failures. I would keep independent tasks and tests for final evaluation.
 
-A reward is immediate feedback. A **return** adds future feedback:
+**Example.** A hardcoded function returning 0 passes 3 of 8 tests for finding the first unique character. It receives reward 0 under an all-tests-pass contract. Adding seven copies of an already passed test would inflate its pass fraction without improving test coverage.
 
-$$
-G_t=\sum_{k=t}^{T-1}\gamma^{k-t}r_k,
-$$
+**Follow-up: What if the grader crashes?** That is missing evidence, not automatically incorrect code. Preserve the attempt and recover under a predefined policy. A candidate exceeding its documented runtime budget is a different, defined task outcome.
 
-where $\gamma\in[0,1]$ discounts later rewards. Finite-response LLM recipes often use $\gamma=1$; discounting is a modeling choice, not a requirement.
+## 5. How do tool costs change the reward?
 
-Consider three transitions with rewards $[-0.05,0,1]$: pay for a calculator, continue, then submit correctly. With $\gamma=1$, returns are $[0.95,1,1]$. At the first action, the return includes both the tool cost and the eventual success. With $\gamma=0.9$, it becomes $[0.76,0.9,1]$. Discounting changes preferences about when reward arrives; it does not merely improve numerical stability.
+**Answer.** Costs make the objective reflect resources as well as success. I would choose them deliberately because a large penalty can teach the model to guess instead of verifying. Authorization and other mandatory constraints should also be enforced independently of a negotiable reward average.
 
-The value $V^\pi(h_t)$ is expected future return from the current history under policy $\pi$. The action value $Q^\pi(h_t,a_t)$ additionally conditions on the chosen action. Their difference,
+**Example.** Direct answering succeeds with probability 0.4 and earns expected reward 0.4. A calculator succeeds with probability 0.95 and costs 0.05 per call, giving $0.95-0.05=0.90$. Under this simplified reward, using the calculator is worthwhile.
 
-$$
-A^\pi(h_t,a_t)=Q^\pi(h_t,a_t)-V^\pi(h_t),
-$$
+**Follow-up: Should every unnecessary call get a penalty?** Possibly, if efficiency is part of the task. Validate the resulting success-versus-cost tradeoff; a cheaper agent that abandons difficult cases may fail the product goal.
 
-is the **advantage**: how much better the action is than the policy's ordinary expectation at that point. In data, we estimate it, for example with $G_t-V(h_t)$.
+<a id="3-reward-return-value-and-advantage-answer-different-questions"></a>
 
-A successful answer with return 1 has advantage 0.1 if the baseline is 0.9, but advantage 0.8 if the baseline is 0.2. Both succeeded; one exceeded expectations more. A negative advantage does not necessarily mean the response is objectively unacceptable—it may simply be worse than alternatives available for that prompt.
+## 6. What is the difference between reward and return?
 
-**Credit assignment** asks which actions deserve credit for eventual success. Applying one final reward to every generated token supplies a learning signal, but it does not establish that every token was useful. A lucky answer after a bad calculation can reinforce the wrong path. Reliable intermediate checks can improve feedback, but an inaccurate step judge introduces new errors and incentives.
+**Answer.** Reward is feedback at a particular transition. Return adds the future rewards that follow an action, optionally discounting later ones. With $G_t=\sum_{k=t}^{T-1}\gamma^{k-t}r_k$, $r_k$ is reward at step $k$, $T$ is the ending step, and $\gamma$ controls discounting.
 
-### Runnable exercise: returns and terminal-versus-cutoff advantages
+**Example.** Rewards `[-0.05, 0, 1]` mean paying for a tool and later answering correctly. With $\gamma=1$, returns are `[0.95, 1, 1]`. With $\gamma=0.9$, they become `[0.76, 0.9, 1]`, so the first action receives less credit for delayed success.
 
-The following code operates on one stored trajectory segment. It does not accept padding or concatenate reset episodes; a continuing segment needs its own final-state value.
+**Follow-up: Is discounting required for LLM responses?** No. Finite-response recipes often use 1. Discounting changes the objective's treatment of delay; it is not just a numerical trick.
 
-```python
-import torch
+## 7. What are value and advantage?
 
-rewards = torch.tensor([-0.05, 0.0, 1.0], dtype=torch.float64)
-returns = torch.zeros_like(rewards)
-carry = torch.tensor(0.0, dtype=rewards.dtype)
-for t in range(len(rewards) - 1, -1, -1):
-    carry = rewards[t] + carry  # gamma = 1
-    returns[t] = carry
-assert torch.allclose(returns, torch.tensor([0.95, 1.0, 1.0], dtype=torch.float64))
+**Answer.** Value estimates the future return expected from the current situation under the policy. Advantage measures how much better an action performed than that baseline. An estimated advantage is often return minus predicted value, so it expresses relative improvement rather than absolute correctness.
 
-@torch.no_grad()
-def segment_gae(rewards, values, final_value, terminal, gamma=1.0, lam=1.0):
-    # terminal means the task genuinely ended after the last stored action.
-    next_value = torch.zeros_like(final_value) if terminal else final_value
-    carry = torch.zeros_like(final_value)
-    advantages = torch.zeros_like(rewards)
-    for t in range(len(rewards) - 1, -1, -1):
-        delta = rewards[t] + gamma * next_value - values[t]
-        carry = delta + gamma * lam * carry
-        advantages[t] = carry
-        next_value = values[t]
-    return advantages, advantages + values
+**Example.** A successful answer with return 1 has advantage 0.1 when value is 0.9, but advantage 0.8 when value is 0.2. Both succeeded; the second exceeded its baseline more.
 
-values = torch.tensor([0.2, 0.4], dtype=torch.float64)
-a, target = segment_gae(torch.tensor([0., 1.], dtype=torch.float64), values,
-                        torch.tensor(99., dtype=torch.float64), terminal=True)
-assert torch.allclose(a, torch.tensor([0.8, 0.6], dtype=torch.float64))
-assert torch.allclose(target, torch.ones_like(values))
-# Artificial collection cutoff: bootstrap from the same task's final observation.
-a, target = segment_gae(torch.tensor([0.], dtype=torch.float64), values[:1],
-                        torch.tensor(0.7, dtype=torch.float64), terminal=False)
-assert torch.allclose(a, torch.tensor([0.5], dtype=torch.float64))
-print("Return, terminal and cutoff checks passed")
-```
+**Follow-up: Why subtract a baseline?** A suitable action-independent baseline can reduce policy-gradient variance without changing the expected on-policy gradient. That claim does not automatically hold for a baseline that depends on the sampled action.
 
-## 4. How can a non-differentiable reward train a differentiable model?
+**Follow-up: Can a correct answer have negative advantage?** Yes, if its scored return, including costs, is below the baseline. Inspect the reward and baseline before treating advantage as a correctness label.
 
-We cannot differentiate through “sample token 17” or through an ordinary unit-test verdict. We can differentiate the log-probability the model assigned to its sampled action. For an undiscounted episodic objective, REINFORCE uses an estimate of the form
+<a id="4-how-can-a-non-differentiable-reward-train-a-differentiable-model"></a>
 
-$$
-\nabla_\theta J\approx\frac1M\sum_{i=1}^{M}\sum_t
-\nabla_\theta\log\pi_\theta(a_{i,t}\mid h_{i,t})\,\hat A_{i,t}.
-$$
+## 8. How can a non-differentiable verifier train the model?
 
-Here $M$ is the number of sampled trajectories and $\hat A$ is a detached advantage estimate. Gradient ascent reinforces better-than-baseline sampled actions. In ordinary gradient-descent code, minimize the negative expression. For a discounted start-state objective, include the corresponding outer time discount or specify the discounted-state sampling convention.
+**Answer.** We differentiate the probability of the sampled actions, not the verifier or the sampled token IDs. In an undiscounted policy-gradient update, minimize $-\sum_t\log\pi_\theta(a_t\mid h_t)\hat A_t$, averaged over attempts. Here $h_t$ is the available history, $a_t$ the chosen action and $\hat A_t$ a detached advantage estimate.
 
-An action-independent baseline can reduce estimator variance without changing the expected on-policy score-function gradient. That statement needs its assumptions: a baseline depending on the sampled action, clipping or reusing stale data changes the analysis. When a learned critic supplies the baseline, detach actor advantages so actor gradients do not accidentally optimize their own targets. Train the critic separately against appropriate return targets.
+**Example.** A sampled action has advantage +1. Minimizing its negative log-probability increases its likelihood locally; advantage −1 reverses the gradient direction. A unit-test result can supply that feedback without unit tests supporting backpropagation.
 
-**Why not just SFT on correct attempts?** That is a useful rejection-sampling baseline. It imitates retained successes but discards some information about unsuccessful choices and about relative outcomes. RL can use graded feedback on sampled choices, at additional sampling and optimization cost. Neither approach automatically fixes a broken verifier.
+**Follow-up: What should be detached?** Fixed rewards, advantages, rollout probabilities and reference targets during the actor update. Current-policy log-probabilities remain trainable; a critic has its own target and loss.
 
-## 5. PPO and GAE: stabilize updates and estimate advantages
+## 9. Does a final reward identify which reasoning tokens were useful?
 
-Let $\pi_{\mathrm{old}}$ be the frozen policy that generated a rollout batch. The current trainable policy is $\pi_\theta$. Their probability ratio for a recorded token is
+**Answer.** It provides learning signal but not exact causal credit. Broadcasting a final success signal across tokens can reinforce useful steps, irrelevant text and lucky mistakes together. Intermediate rewards can help when the checks are reliable, but they introduce their own grading errors and incentives.
 
-$$
-\rho_t=\frac{\pi_\theta(a_t\mid h_t)}{\pi_{\mathrm{old}}(a_t\mid h_t)}.
-$$
+**Example.** A solution makes two canceling arithmetic mistakes and reaches the correct final number. An outcome checker rewards the number; a reliable process checker can flag the first invalid transformation. The two rewards measure different properties.
 
-Proximal policy optimization (PPO) maximizes a clipped surrogate,
+**Follow-up: Is process supervision always better?** No. Step definitions, label quality, aggregation and cost matter. Rewarding every plausible-looking step may encourage long, convincing solutions without improving correctness.
 
-$$
-L=\mathbb E_t\min\left(\rho_t\hat A_t,
-\operatorname{clip}(\rho_t,1-\epsilon,1+\epsilon)\hat A_t\right).
-$$
+<a id="5-ppo-and-gae-stabilize-updates-and-estimate-advantages"></a>
+<a id="runnable-exercise-see-clipping-and-masks-in-the-gradient"></a>
 
-The parameter $\epsilon$ specifies a clipping interval. With $\epsilon=0.2$, advantage $+2$ and ratio 1.5, the minimum is $\min(3,2.4)=2.4$: increasing an already favored action further earns no extra surrogate reward. For advantage $-2$ at the same ratio, it is $\min(-3,-2.4)=-3$: the unfavorable increase is still penalized. The sign is essential.
+## 10. What does PPO clipping actually do?
 
-Clipping does **not** guarantee probabilities stay within 20%. Shared parameters, other tokens and optimizer dynamics can move them beyond the interval. It removes some incentives in a sampled objective rather than projecting the whole policy into a hard constraint. [PPO](https://arxiv.org/abs/1707.06347) supports several minibatch updates on recent sampled data; it does not require new rollouts for every gradient step.
+**Answer.** Proximal policy optimization (PPO) compares current probabilities with those of the policy that collected the rollout batch. It clips parts of the surrogate objective so an already helpful change stops earning additional surrogate reward. It does not enforce a hard maximum probability change; the advantage's sign determines which direction is clipped.
 
-Generalized advantage estimation combines value residuals. Define
+**Example.** With clipping interval `[0.8, 1.2]`, probability ratio 1.5 and advantage +2 give $\min(1.5\times2,1.2\times2)=2.4$. With advantage −2, the minimum is −3, so the unfavorable probability increase remains penalized.
 
-$$
-\delta_t=r_t+\gamma V(h_{t+1})-V(h_t),\qquad
-\hat A_t=\delta_t+\gamma\lambda\hat A_{t+1},
-$$
+**Follow-up: Can the ratio exceed 1.2?** Yes. Shared parameters, other actions and optimizer dynamics can move it beyond the interval. Monitor actual policy changes and quality; see the [PPO paper](https://arxiv.org/abs/1707.06347).
 
-with terminal and segment boundaries handled explicitly. The parameter $\lambda$ controls the weighting of later residuals and the bias–variance tradeoff. At true termination the next-state value is zero. At an artificial collection cutoff in a continuing task, bootstrap from the final pre-reset observation, then stop the stored trace before another episode. [GAE](https://arxiv.org/abs/1506.02438) motivates this residual-based estimator.
+<a id="runnable-exercise-returns-and-terminal-versus-cutoff-advantages"></a>
 
-The example above makes the distinction concrete: a cutoff with reward 0, current value 0.2 and next-state value 0.7 has residual 0.5. Incorrectly treating it as terminal produces −0.2. But if exhausting the task's allowed budget is itself terminal failure, use that contract; do not invent a continuation value to make the outcome look better.
+## 11. What is GAE, and why do terminal boundaries matter?
 
-## 6. GRPO: compare several attempts at the same prompt
+**Answer.** Generalized advantage estimation combines value-prediction residuals across future steps. Its residual is $\delta_t=r_t+\gamma V(h_{t+1})-V(h_t)$, with the next value removed at true termination. It trades reliance on the critic against sampled future feedback; stored traces must stop before a different episode.
 
-A separate critic costs memory, training and debugging. Group relative policy optimization (GRPO) uses a group of same-prompt completions to construct relative advantages instead. For rewards $r_1,\ldots,r_K$, one common outcome-reward convention is
+**Example.** At a collection cutoff, reward 0, current value 0.2 and continuing-state value 0.7 give residual 0.5 with $\gamma=1$. Treating that cutoff as terminal would give −0.2. The boundary decision reverses the learning signal.
 
-$$
-\bar r=\frac1K\sum_i r_i,\quad
-\sigma=\sqrt{\frac1K\sum_i(r_i-\bar r)^2},\quad
-A_i=\frac{r_i-\bar r}{\sigma+\varepsilon}.
-$$
+**Follow-up: What if the response exhausted its allowed budget?** If the task defines that as terminal failure, use that outcome. Artificial collection truncation is different; bootstrap from the final pre-reset observation. [GAE paper](https://arxiv.org/abs/1506.02438).
 
-Here $K$ is group size and $\varepsilon$ is stabilization, distinct from PPO's clip threshold. This formula uses population standard deviation. Set advantages to zero explicitly if variance is zero, especially if stabilization is disabled.
+<a id="6-grpo-compare-several-attempts-at-the-same-prompt"></a>
 
-Rewards $[1,1,0,0]$ give mean 0.5, standard deviation 0.5 and advantages approximately $[1,1,-1,-1]$. Rewards $[1,1,1,1]$ or $[0,0,0,0]$ provide no relative task gradient. A separate entropy or KL term may still act. Changing learning rate cannot create missing comparisons.
+## 12. How does GRPO avoid a learned critic?
 
-The outcome advantage is broadcast across response tokens in this recipe, followed by a token-level clipped policy loss. Standardization and loss reduction matter: dividing each response by its length weights tokens differently from averaging across all valid tokens. These choices change the effective objective. [DeepSeekMath](https://arxiv.org/abs/2402.03300) introduces GRPO; the name should not be treated as a guarantee of one universal implementation.
+**Answer.** Group relative policy optimization (GRPO) compares several completions of the same prompt to construct relative advantages. One outcome-reward convention centers each reward by the group mean and divides by the group's standard deviation plus stabilization. A token-level PPO-style objective can then reinforce the relatively better completions without learning a state-value critic.
 
-### Runnable exercise: see clipping and masks in the gradient
+**Example.** Rewards `[1, 1, 0, 0]` have mean 0.5 and population standard deviation 0.5. Their standardized advantages are approximately `[1, 1, -1, -1]`. The comparison is within this prompt's group, not a claim that every positive advantage represents globally good behavior.
 
-```python
-import torch
+**Follow-up: Is the whole recipe fixed by the name?** No. Standard-deviation convention, KL, clipping and token/response reduction matter. [DeepSeekMath](https://arxiv.org/abs/2402.03300) introduces GRPO; implementations vary.
 
-# Three stored token actions; the last is an external observation, not an action.
-new_logp = torch.tensor([-1.0, -1.2, -0.7], requires_grad=True)
-old_logp = torch.tensor([-1.0, -1.2, -0.7])
-action_mask = torch.tensor([True, True, False])
-advantage = torch.tensor([1.0, -1.0, 100.0])
-# Check the saturated surrogate for both advantage signs.
-probe_ratio = torch.tensor([1.5, 1.5])
-probe_advantage = torch.tensor([2.0, -2.0])
-probe = torch.minimum(probe_ratio * probe_advantage,
-                      probe_ratio.clamp(0.8, 1.2) * probe_advantage)
-assert torch.allclose(probe, torch.tensor([2.4, -3.0]))
+## 13. What happens if every GRPO completion gets the same reward?
 
-ratio = (new_logp - old_logp).exp()
-surrogate = torch.minimum(ratio * advantage,
-                           ratio.clamp(0.8, 1.2) * advantage)
-loss = -surrogate[action_mask].mean()
-loss.backward()
-assert new_logp.grad[0] < 0  # Descent raises the favored log-probability.
-assert new_logp.grad[1] > 0  # Descent lowers the disfavored log-probability.
-assert new_logp.grad[2] == 0  # Observation is context, not a chosen action.
+**Answer.** Centered rewards are zero, so there is no relative task gradient. Define zero advantages explicitly when standard deviation is zero instead of evaluating an undefined division. A separate KL regularizer or entropy term, which encourages action diversity, can still change the policy.
 
-rewards = torch.tensor([[1., 1., 0., 0.], [1., 1., 1., 1.]])
-centered = rewards - rewards.mean(-1, keepdim=True)
-std = centered.square().mean(-1, keepdim=True).sqrt()
-denominator = torch.where(std > 0, std, torch.ones_like(std))
-group_advantages = centered / denominator
-assert torch.allclose(group_advantages[0], torch.tensor([1., 1., -1., -1.]))
-assert group_advantages[1].abs().sum() == 0
-print("Clipping, gradient signs, action masks and zero-variance checks passed")
-```
+**Example.** Four attempts all receive 0. Their mean is 0 and none is better than its siblings. Raising the learning rate cannot create a comparison signal that the reward did not provide.
 
-This exposes loss mechanics using independent log-probability tensors. It omits a neural network, rollout collection, reference KL and distributed reduction. A real policy's probabilities are coupled through softmax and shared parameters; a one-token gradient assertion is a local check, not a promise about every probability after an optimizer update.
+**Follow-up: How would you obtain useful signal?** First check the parser and reward attachment. Then test better initialization, a suitable curriculum, more diverse attempts or reliable partial feedback; count all generation cost.
 
-## 7. KL: keep old policy and reference policy separate
+**Follow-up: Does reward scaling change GRPO?** Multiplying all group rewards by a positive constant largely cancels under standardization, apart from stabilization. Mean-centered-only or raw-reward objectives behave differently.
 
-The old policy collected a recent batch. The reference policy $\pi_{\mathrm{ref}}$ is a chosen anchor, often an SFT checkpoint. Refreshing the old policy each iteration is not equivalent to anchoring the learner to a fixed reference.
+<a id="7-kl-keep-old-policy-and-reference-policy-separate"></a>
 
-A common regularized objective is
+## 14. Why are the old policy and reference policy different?
 
-$$
-J(\theta)=\mathbb E_{x\sim\mathcal D,\,y\sim\pi_\theta(\cdot\mid x)}[R(x,y)]
--\beta\,\mathbb E_x D_{\mathrm{KL}}(\pi_\theta(\cdot\mid x)\|\pi_{\mathrm{ref}}(\cdot\mid x)),
-$$
+**Answer.** The old policy generated a recent rollout batch and supplies the probability-ratio denominator. The reference policy is a chosen anchor, often a frozen supervised fine-tuning (SFT) checkpoint. Refreshing the old policy each batch does not provide the same constraint as penalizing divergence from that fixed reference.
 
-where $x$ is a task prompt, $y$ a completion and $\beta>0$ the cost of movement relative to reward units. Fixing reward scale, a larger coefficient favors staying closer. Scaling raw rewards changes that balance in an unnormalized objective; standardizing rewards within groups can cancel a common positive scale factor, so inspect the implemented loss rather than copying a rule across algorithms.
+**Example.** A sampled token had old probability 0.1 and current probability 0.2, so its PPO ratio is 2. If its reference probability is 0.05, current/reference is 4. Substituting 4 for 2 changes the update.
 
-One sampled log-ratio can be negative even though full KL is nonnegative. Its expectation equals the corresponding KL only under the appropriate sampling distribution. Old-policy samples are not automatically new-policy samples, and a per-prefix conditional regularizer is not the entire new-policy trajectory KL.
+**Follow-up: What does beta control?** KL divergence measures how different the policy distributions are. In reward-minus-beta-KL, beta scales the cost of movement relative to reward units. Its effect depends on reward scaling, normalization and the implemented objective; there is no universal healthy coefficient.
 
-Most importantly, KL is a regularizer rather than a safety certificate. Reward hacking occurs when the model exploits a scoring shortcut: verbose explanations score highly without being correct, or code recognizes public test inputs. Watch for rising training reward alongside flat independent success, length changes or suspicious outputs. Repair the scoring contract and evaluate fresh tasks; adjusting beta alone cannot make an invalid reward measure truth.
+## 15. Does KL prevent reward hacking?
 
-## 8. When would you choose DPO instead of online RL?
+**Answer.** KL discourages movement from the reference but does not certify correctness or safety. Reward hacking means exploiting a scoring shortcut rather than improving the intended behavior. I would compare training reward with independent outcomes and inspect suspicious changes before optimizing harder.
 
-Direct preference optimization (DPO) uses chosen/rejected response pairs and a reference-adjusted likelihood gap. For the same prompt, define $y_w$ as preferred and $y_l$ as rejected. Its standard loss is
+**Example.** A judge rewards long confident answers, so responses become longer and receive higher reward while factual accuracy stays flat. The policy improved its score, but the score did not establish better answers.
 
-$$
--\log\sigma\left(\beta\left[
-\log\frac{\pi_\theta(y_w\mid x)}{\pi_{\mathrm{ref}}(y_w\mid x)}
--\log\frac{\pi_\theta(y_l\mid x)}{\pi_{\mathrm{ref}}(y_l\mid x)}\right]\right).
-$$
+**Follow-up: Does a sampled log-ratio equal KL?** Its expectation corresponds to KL only under the appropriate distribution and estimator. One sampled log-ratio may be negative even though full KL is nonnegative; stale samples need separate treatment.
 
-Here $\sigma$ is the logistic sigmoid; its role is unrelated to the group standard deviation above. Sequence log-probabilities sum response-token conditionals, excluding prompt and padding. [DPO](https://arxiv.org/abs/2305.18290) derives this objective by relating preference rewards to a KL-regularized optimal policy. Standard offline training does not generate fresh completions within each update.
+<a id="8-when-would-you-choose-dpo-instead-of-online-rl"></a>
 
-Use a preference-data baseline when good comparisons already exist and online sampling is expensive. Online RL becomes attractive when the policy must explore its own evolving solutions, interact with an environment or obtain reliable verifiable outcomes. It also introduces sampling cost, distribution shift and more infrastructure. Iterative DPO can refresh data between rounds; neither family is inherently best for every task.
+## 16. When would you choose DPO instead of online RL?
 
-DPO may increase the preferred/rejected margin while lowering both absolute response probabilities. Its beta also changes the logistic gradient scale; interpreting it exactly like a learning-rate knob is misleading. Whatever method is selected, track independent behavior and compute, not just its training loss.
+**Answer.** Direct preference optimization (DPO) is a useful baseline when good chosen/rejected comparisons already exist and online sampling is expensive. It trains a reference-adjusted likelihood gap using a preference loss, without fresh rollouts inside each standard offline update. Online RL may suit evolving exploration or interactive tasks, but adds sampling and infrastructure costs.
 
-## 9. Multi-turn agents: external text is context, not an action label
+**Example.** A support team already has expert rankings of alternative replies. I would compare a DPO baseline against an online approach under the same training and evaluation budgets, rather than collecting expensive new rollouts by default.
 
-Suppose the transcript contains user text, an assistant tool call, calculator output and a final answer. The action mask identifies tokens actually chosen by the policy: tool-call tokens and final-response tokens. User and tool-output tokens provide context but are not reinforced as though the policy generated them. Shift next-token targets consistently, including role delimiters and termination tokens according to the chat-template contract.
+**Follow-up: Must DPO increase the chosen answer's probability?** No. It can improve the reference-adjusted gap while both absolute probabilities fall. Judge it by independent behavior, not loss alone. [DPO paper](https://arxiv.org/abs/2305.18290).
 
-Masking token losses does not mean deleting tool observations from attention. The next action must still condition on those observations. It also does not imply every observation-position activation has zero gradient: later action predictions can backpropagate through contextual computation. The mask controls the directly scored decisions.
+<a id="9-multi-turn-agents-external-text-is-context-not-an-action-label"></a>
 
-A trajectory-level reward can reinforce an entire workflow, but failures need localization. Did the agent choose the wrong tool, provide wrong arguments, misread the result, or submit the wrong answer? Outcome success and stage diagnostics answer different questions. Process rewards should reward verified progress rather than a specific reference wording or one exact valid plan.
+## 17. Which tokens should an agent's policy loss score?
 
-Include realistic tool latency, token and call budgets. Unlimited retries can make training success look high while producing an unusably expensive agent. Conversely, an excessive call penalty can teach the policy to avoid necessary verification. Measure a success-versus-cost curve and enforce permissions independently of rewards.
+**Answer.** Score the tokens actually chosen by the policy, including generated tool calls and answers under the chosen template. User messages, tool observations and padding are context rather than generated actions. Shift next-token labels and masks consistently so each score belongs to the intended target token.
 
-## 10. Reliability and evaluation complete the learning loop
+**Example.** The assistant generates a calculator call, receives `391`, and generates a final answer. Its tool-call and final-answer tokens receive policy-loss terms. The calculator's `391` remains visible as context but is not reinforced as though the assistant generated it.
 
-A useful rollout record includes task and sample IDs, behavior-policy version and log-probabilities, sampling settings, generated-action masks, raw observations, verifier version and ending reason. Temperature and top-p sampling change the behavior distribution. Using the wrong denominator in a probability ratio can silently turn a plausible-looking loss into a different estimator. Truncating sampling support also complicates exact off-policy correction.
+**Follow-up: Does masking an observation mean zero gradient everywhere at that position?** No. Later action predictions can backpropagate through contextual computation. The mask controls which decisions are directly scored, not every internal gradient path.
 
-When samplers lag behind the learner, track version lag, queue age and ratio distributions. Clipping does not repair arbitrary stale data or missing support. Bound accepted lag under the algorithm's protocol, apply backpressure and retain enough records to diagnose a failed update.
+## 18. What would you do if training suddenly became unstable?
 
-A timeout can be task failure or missing measurement depending on which component timed out. A program exceeding its declared budget is a defined outcome; a broken grading node is infrastructure failure. Preserve that distinction through storage and aggregation. A worker crash after a remote tool write also requires reconciliation or stable idempotency keys; deduplicating the recorded score cannot undo duplicate side effects.
+**Answer.** I would first check data and loss correctness: reward attachment, action masks, ending reasons and behavior-policy probabilities. Then I would examine rollout lag, ratios, gradient norms and the actual update size. Samplers can fall behind the learner, and clipping cannot make arbitrarily stale data on-policy again.
 
-Finally, evaluate on independent task families, sources or repositories, with comparable inference budgets. Hold out verifier-development examples as well as training prompts. Repeat stochastic tasks and quantify uncertainty using the task as a cluster when attempts share it. Report pass@1, actual selector-assisted success if applicable, cost, invalid outputs and critical safety failures. Pass@k means at least one of k attempts succeeds, not that a deployed selector knows which one.
+**Example.** Increasing queue depth causes older rollout versions to reach the learner. Probability ratios jump even though reward distributions look similar. I cap accepted lag under the training protocol and test whether independent quality and update behavior recover.
 
-**Say it aloud:** “I would accept a training improvement only after independent, budget-matched evaluation. First I would verify the action masks, reward attachment, rollout policy probabilities and ending semantics. Then I would check whether higher reward translates into better task success, rather than a better way to exploit our grader.”
+**Follow-up: Can I use the inference engine's log-probability field directly?** Verify its convention. Temperature and top-p alter the behavior distribution; mixing transformed sampling probabilities with incompatible learner probabilities changes the estimator and may lose required support.
 
-## Follow-up questions with direct answers
+## 19. How should rollout failures and retries be handled?
 
-**Is RLHF an alternative to PPO?** They name different things. RLHF describes learning from human feedback; PPO is one optimization approach. Verifiable-reward RL changes the feedback source; it can use PPO-style or group-relative objectives.
+**Answer.** Separate task failure from missing measurement and preserve the original records. Retry recoverable infrastructure work under a bounded policy without silently replacing failed attempts until they pass. For mutable tools, score recovery and side effects as well as the final text.
 
-**Does GRPO require four attempts?** No. Group size is a budget and signal choice. With binary success probability $p$, K independent attempts produce a mixed group with probability $1-p^K-(1-p)^K$. Larger groups cost more generation and can reduce prompt coverage under a fixed budget.
+**Example.** A test booking commits, but its response times out. A retry using a new operation identity creates a duplicate. The workflow needs status reconciliation or a stable idempotency identity; deduplicating its stored score cannot undo the duplicate booking.
 
-**Why does a perfect group have zero advantage?** All outcomes equal the group baseline. There is no within-group evidence favoring one completion. A separate regularizer can still act; all-zero task advantages do not imply that the entire optimizer must stop.
+**Follow-up: What must a checkpoint preserve?** Model and optimizer state plus relevant RNG/data position, policy/reward versions, rollout identities and outstanding operations. Weights alone do not reproduce a distributed training run or undo external writes.
 
-**Can I replace the critic with the group average?** That supplies a prompt-level relative baseline, not a learned value at every intermediate state. It changes variance, compute and credit estimation. Evaluate the tradeoff rather than treating it as the same estimator with one model deleted.
+<a id="10-reliability-and-evaluation-complete-the-learning-loop"></a>
+<a id="follow-up-questions-with-direct-answers"></a>
 
-**Is a clipped PPO loss enough to guarantee stable learning?** No. Incorrect rewards, bad masks, stale rollouts or overly large updates can still break training. Monitor actual behavior and run small end-to-end correctness checks before scaling.
+## 20. How do you know reinforcement learning actually helped?
 
-**What if a correct answer receives a negative advantage?** It can be below its baseline after costs, noise or a richer reward. Inspect the reward and baseline definitions. Advantage indicates relative improvement; it is not a universal correctness label.
+**Answer.** Compare checkpoints on independent tasks with trustworthy graders and matched inference budgets. Measure success, critical failures, invalid outputs and resource costs, repeating stochastic tasks where useful. Quantify uncertainty at the appropriate task/source level rather than treating related attempts as independent problems.
 
-**Can a larger judge solve reward hacking?** It may improve measurement, but it can share shortcuts or be manipulated. Validate it against independent labels or executable outcomes, include adversarial cases, and audit both agreements and disagreements.
+**Example.** Training reward rises, but fresh coding tasks have unchanged pass@1 and longer outputs. I inspect weak tests, leakage and verbosity incentives before declaring a capability gain. Selecting the best of many attempts must include the selector's actual success and total cost.
 
-**What should I implement first in an interview exercise?** A tiny fixed-action problem with trusted rewards, a masked log-probability loss and gradient-sign assertions. Explain the sampled, detached and trainable tensors. Only then add a critic, clipping, grouping or a model wrapper.
+**Follow-up: What does pass@k tell you?** Whether at least one of k sampled attempts succeeds under the protocol. It does not show that a deployed selector can identify it, or that repeated actions are safe.
 
+<a id="a-focused-practice-pass"></a>
 
-## A focused practice pass
+## A two-minute answer to practice
 
-Spend 10 minutes explaining a rollout and designing a reward for a math or coding task. Spend 15 minutes computing returns, values and advantages for one three-step trajectory. Spend 20 minutes running the examples and explaining every detached, sampled and trainable quantity. Finish by comparing PPO, GRPO and DPO aloud, then diagnose a training run whose reward rises while held-out success falls.
+“Reinforcement learning starts with the model's own attempts. I would define the environment, allowed actions, resource budget and trusted reward before choosing an optimizer. For math that might be a canonical final-answer check; for code it means isolated execution with reliable tests. A grader outage stays separate from a wrong answer.
 
-Continue with [agentic evaluation fundamentals](43_agentic_eval_fundamentals.md) to test whether the trained behavior is useful. For rollout-serving costs, use [LLM systems fundamentals](41_llm_systems_fundamentals.md). Return to the [two-week plan](../73_night_before_review/TWO_WEEK_PLAN.md).
+“The update reinforces sampled actions that perform better than a baseline. Return includes future feedback; advantage compares it with expected return. PPO controls incentives relative to the behavior policy, but clipping is not a hard probability bound. GRPO uses same-prompt comparisons instead of a learned critic and needs informative reward differences. The fixed reference used for KL is distinct from the policy that collected the latest batch.
+
+“For agents, I would preserve action masks, tool observations and ending semantics, then diagnose failures using the actual trace. I would track rollout staleness and side effects as well as loss. Finally, I would require independent, budget-matched task improvement. Higher reward alone may mean we trained a better grader exploit.”
+
+Continue with [agent evaluation questions](43_agentic_eval_fundamentals.md), review [LLM systems questions](41_llm_systems_fundamentals.md), or return to [the two-week plan](../73_night_before_review/TWO_WEEK_PLAN.md).
