@@ -282,7 +282,7 @@ When does a multi-agent design pay for its coordination cost?
 
 **Workbook.** [Evaluating LLM and agent systems](../77_two_week_workbook/11_agent_evaluation.md) — the equations, the code to type from memory, and the questions with a spoken answer for each. Work the page before you open anything else.
 
-**Fundamentals route.** Read [Agentic evaluation: measure whether the right job was completed](../77_two_week_workbook/43_agentic_eval_fundamentals.md). Follow the refund-agent fixture from task contract through trusted grading, reliability and paired comparison. Run the grader and bootstrap, then explain sandbox resets and commit-then-timeout recovery. Use [RL fundamentals](../77_two_week_workbook/42_rl_fundamentals.md) to connect evaluation outcomes back to training rewards.
+**Fundamentals route.** Read [Agentic evaluation: measure whether the right job was completed](../77_two_week_workbook/43_agentic_eval_fundamentals.md). Follow the refund-agent fixture from task contract through trusted grading, reliability and paired comparison. Run the grader and bootstrap, then explain sandbox resets and commit-then-timeout recovery. Continue with oracle failure diagnosis, RAG evidence tests, calibration/abstention, paired experiments and the cost-weighted claims-review case; the chapter ends with a 60-minute revision route. Use [RL fundamentals](../77_two_week_workbook/42_rl_fundamentals.md) to connect evaluation outcomes back to training rewards.
 
 
 **Read.** Start with the [Evaluation frameworks deep dive](https://fahimfaisal.info/agentic-ai-evaluation-guide/02_evaluation_frameworks/EVALUATION_FRAMEWORKS_DEEP_DIVE.html) for how to structure an eval at all.
