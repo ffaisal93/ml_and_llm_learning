@@ -16,7 +16,7 @@ These three single-page chapters build each topic from a concrete example instea
 
 - [LLM systems fundamentals: from token math to serving](41_llm_systems_fundamentals.md): transformer matrix operations, why KV is cached, prefill/decode FLOPs, cache sizing, roofline reasoning, vLLM, paging, batching and quantization. Use on Days 5 and 7.
 - [Reinforcement learning for LLMs](42_rl_fundamentals.md): rollouts, math/coding rewards, returns and advantages, PPO/GAE, GRPO, DPO, tool-action masks and training failures. Use on Day 6.
-- [Agentic evaluation fundamentals](43_agentic_eval_fundamentals.md): task contracts, trusted grading, oracle diagnosis, RAG, paired experiments, rare failures, calibration, post-training comparisons and a worked claims-review release decision. Use on Day 10.
+- [Agent evaluation: interview questions and follow-ups](43_agentic_eval_fundamentals.md): 24 interview questions, each with a short spoken answer, one concrete example and answered follow-ups. Covers task success, judges, RAG, statistics, recovery, training and deployment. Use on Day 10.
 
 ## Evaluation-role interview practice
 

@@ -669,7 +669,7 @@
   - [LLM Inference and Serving](77_two_week_workbook/08_inference_serving.md)
   - [LLM Systems Fundamentals: From Token Math to Serving](77_two_week_workbook/41_llm_systems_fundamentals.md)
   - [RL Fundamentals: Rollouts, Rewards and Policy Updates](77_two_week_workbook/42_rl_fundamentals.md)
-  - [Agentic Evaluation Fundamentals](77_two_week_workbook/43_agentic_eval_fundamentals.md)
+  - [Agent Evaluation: Interview Questions and Follow-ups](77_two_week_workbook/43_agentic_eval_fundamentals.md)
   - [Retrieval-Augmented Generation](77_two_week_workbook/09_rag.md)
   - [Agents](77_two_week_workbook/10_agents.md)
   - [Evaluating LLM and Agent Systems](77_two_week_workbook/11_agent_evaluation.md)

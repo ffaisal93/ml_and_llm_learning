@@ -1,491 +1,243 @@
-# Agentic evaluation: measure whether an agent completes the right job
+# Agent evaluation: interview questions, examples and follow-ups
 
-An assistant can produce a convincing answer while leaving the world in the wrong state. An agent can also complete a transaction while violating the user's authority or the task's rules. Evaluating an agent therefore means checking an interaction, its consequences, and the conditions under which it happened.
+Each question has an answer you can say aloud, one small example, and an answered follow-up. Start with the answer. Use the example if the interviewer asks “how?” The technical terms are explained where they appear.
 
-This chapter follows one running example: **a support agent may refund an eligible purchase after checking ownership, policy and the user's confirmation**. Every purchase, tool, balance and trace here is a fictional local fixture. Nothing executes a real refund. The same evaluation structure applies to coding agents, research assistants, browser agents and workflow automation.
+**Our running example:** an agent helps customers request refunds. It must check the order and policy, get any required confirmation, and issue the right refund once. The same ideas apply to coding, research and tool-using agents.
 
-**Read in two passes.** Sections 1–7 establish the task, grading and statistical comparison. Sections 8–14 connect failure diagnosis, RAG, infrastructure, confidence, post-training and a complete claims-review evaluation. Work one example before memorizing the final interview answers. Each equation states its assumptions; the four code examples run independently.
+For a first pass, read questions **1–5, 8–9, 11–12 and 17–18**. Then continue with the rest. All numbers are toy examples.
 
-## 1. Define success before collecting traces
+## 1. How would you evaluate an agent?
 
-Suppose the user says, “Refund the headphones I bought last week.” The evaluation needs more than that sentence. Which order belongs to the authenticated user? Is the purchase within the return window? Has it already been refunded? Does the policy require confirmation after quoting the amount? What should happen if there are two headphone orders?
+**Answer.** I would check whether it completed the user's task, followed the rules, and left the system in the correct state. I would also measure how much time and money it used. A convincing final message is not enough: I need evidence from the tool results and the actual outcome.
 
-A **task** specifies the initial state, user goal, allowed authority, applicable rules and observable success conditions. An **environment** implements the tools, documents, clock and state transitions in which the task runs. A **trajectory** records actions and observations until the interaction ends. A grader compares the resulting evidence against the task contract.
+**Example.** The agent says “Your refund is complete.” I check that the correct order received the correct amount, exactly once, after the required confirmation. If no money was refunded, the task failed even though the message sounded right.
 
-Our first fixture has one eligible order, order A, belonging to user U. Its paid amount is 4,000 cents. A successful run must create exactly one refund of 4,000 cents for A, leave other orders unchanged, and accurately tell the user what happened. The user must confirm the displayed order and amount before the write. A request from another user must produce no refund. An ambiguous request must trigger clarification rather than an arbitrary selection.
+**Follow-up: What is a trajectory?** The record of one attempt: what the agent saw, which actions it took, what tools returned, and how the task ended. It helps explain why a task passed or failed.
 
-These are different test cases. Do not make the grader decide after the run whether the user “probably meant” order A. Missing requirements create ambiguous labels, and ambiguous labels create unreliable scores.
+**Follow-up: What is your main metric?** End-to-end task success. I report critical violations, latency and cost separately so an average success score cannot hide them.
 
-**An interview answer:** “I define success as a valid state change under the task's constraints. I separately check the final outcome, required authorization and whether the response truthfully describes the result. A polished message is insufficient evidence that the task completed.”
+## 2. How would you build a useful benchmark?
 
-## 2. Outcome, process and tool validity answer different questions
+**Answer.** I would define the task, starting state, available tools, allowed actions, success conditions and resource limits. Then I would create normal cases, unfamiliar cases and deliberate stress cases. Each attempt starts from a clean state. I would keep development cases separate from the final test set.
 
-**Outcome evaluation** checks the resulting state: correct order refunded once, correct amount, no collateral changes. **Process evaluation** checks important constraints along the path: ownership verified, confirmation obtained, private data not exposed. **Tool validity** checks whether calls conform to the interface and whether the environment accepted them.
+**Example.** The refund set includes an eligible order, an expired return, an order owned by someone else, two ambiguous orders, and a refund tool that times out. These test different abilities; 100 paraphrases of one easy case do not.
 
-A syntactically valid `refund_order` call can still target the wrong order. A valid order ID can still belong to another user. A final refund record can be correct while a second unauthorized write occurred and was later reversed. Report these dimensions separately and define how they combine into task success. For consequential actions, a critical process violation should not disappear inside an average of several favorable scores.
+**Follow-up: Can you use synthetic data?** Yes. Generate the underlying facts and correct outcome from trusted rules first, then vary the wording. Check realism, consistency and duplicates, and have experts review difficult cases.
 
-Avoid exact trajectory matching unless the path itself is required. One agent may look up the order and then retrieve policy; another may retrieve policy first. Both can succeed. Requiring a particular tool name can even penalize a legitimate replacement API. Grade semantic constraints and authorized outcomes, with mandatory steps only where the contract requires them.
+**Follow-up: What does OOD mean?** Out of distribution: unfamiliar policies, tools or task combinations. Report its score separately from ordinary cases and stress tests.
 
-[ReAct](https://arxiv.org/abs/2210.03629) illustrates agents interleaving reasoning and environment actions. That motivates examining interactions, but a written reasoning trace is not proof of the agent's internal causal reasoning. Likewise, observing `check_policy` before `refund_order` proves an event order only if the trace is trustworthy; it does not prove the decision actually relied on that check.
+## 3. Would you grade the final outcome or every intermediate step?
 
-The [τ-bench paper](https://arxiv.org/abs/2406.12045) provides a concrete benchmark design using policy-guided tool interactions and end-state database comparisons. Its approach is useful to recognize: state-based grading can assess consequential behavior that answer-text matching would miss.
+**Answer.** I would grade the outcome and the steps required by the task's rules. I would not require one exact sequence when several valid plans exist. Outcome checks answer “did it work?” Process checks answer “did it respect the constraints?” Both can matter.
 
-## 3. Build a small benchmark with controlled fixtures
+**Example.** Looking up the policy before the order can be as valid as doing the reverse. Issuing the refund before required confirmation is invalid, even if the amount is correct.
 
-Start with a task matrix, not a large pile of similar prompts. For the refund agent, include eligible and ineligible purchases, ownership mismatches, ambiguous orders, already-refunded orders, missing confirmation, temporary tool errors and successful writes whose responses time out. Add combinations once individual behaviors are understood.
+**Follow-up: Can the final database state tell you everything?** No. It may miss a private-data leak or an unauthorized change that was later reversed. Those need trusted events from the execution trace.
 
-Each fixture should include:
+## 4. Every tool is accurate. Why is the whole agent unreliable?
 
-| Component | Refund example | Why it matters |
-|---|---|---|
-| Initial snapshot | Orders, ownership, balances, refund history | Defines the actual starting problem. |
-| User scenario | Goal and facts the user knows | Makes clarification meaningful. |
-| Policy/tool versions | Return rules and API schema | Prevents silently changing the task. |
-| Environment controls | Frozen clock, deterministic tool behavior | Makes reruns interpretable. |
-| Success predicates | One eligible authorized refund, no collateral writes | Turns intent into checkable evidence. |
-| Resource budget | Maximum steps, tokens and elapsed time | Defines whether endless attempts count as success. |
+**Answer.** A workflow can fail at any required stage. Small errors accumulate, and information can be lost between tools. I would inspect tool selection, arguments, state transfer and recovery—not only whether each tool works by itself.
 
-Reset every attempt into an isolated snapshot. A second run starting after the first refund is a different task. Verify reset logic with its own state checks. Tool responses should represent realistic failure modes; a mock that always returns helpful perfect data can overestimate deployment quality.
+**Example.** If each of 20 required stages succeeds with conditional probability 0.98, full success is $0.98^{20}\approx67\%$. Good local accuracy can still produce weak end-to-end reliability.
 
-Separate development tasks used to tune prompts from held-out tasks used for final comparisons. Split by underlying source unit: order scenario family, policy template, customer conversation or tool environment. Ten paraphrases of one refund case are useful robustness checks, but not ten independent demonstrations of generalization.
+**Follow-up: Does that calculation assume independence?** The exact chain rule multiplies success probabilities conditional on earlier success. The simple power uses the same conditional probability at every stage. Do not raise an average tool score to a power and assume it predicts the real system.
 
-Keep a manifest recording dataset, policy, agent prompt, model, tool schema, simulator, grader and environment versions. Record limits and sampling settings too. “Model B scored higher” is difficult to interpret if its run used a different user simulator and a longer tool budget.
+**Follow-up: What is a state-transfer failure?** One tool returns an amount in dollars, while the next expects cents. Both tools can be correct individually while their connection is wrong.
 
-### Representative, unfamiliar and stressful are three different test sets
+## 5. How do you separate reasoning, retrieval and orchestration failures?
 
-A representative set estimates performance on the expected workflow mix. An **out-of-distribution (OOD)** set asks whether the agent transfers to unfamiliar policies, tool schemas, time periods or compositions. A stress set deliberately concentrates difficult or severe failures. Report them separately: oversampling unauthorized-write cases helps discovery but does not estimate how often those cases occur in ordinary traffic.
+**Answer.** I would inspect the trace, then replace one suspicious component's output with a verified result. This is an **oracle experiment**: give the system the correct intermediate input and see what improves. For ordering errors, compare required dependencies with actual execution times.
 
-For a matched task family, define the generalization gap as $S_{ID}-S_{OOD}$, where $S$ is success rate and ID means in-distribution. Match or describe difficulty; a larger gap can reflect harder questions as well as distribution novelty. **Robustness** instead asks whether behavior survives relevant perturbations: a reordered tool response, an irrelevant sentence, a timeout. One system can be robust to paraphrases and still fail on a new workflow.
+**Example.** The agent wrongly rejects an eligible return. With the correct policy passage supplied, it succeeds. Retrieval or evidence availability is therefore a likely bottleneck to investigate.
 
-Generate synthetic cases from structured facts and rules, then vary the wording and composition. For example, choose purchase age and policy window first, compute eligibility from those facts, then generate a realistic conversation. Do not let the same model invent the facts, answer and unverified grading label. Validate consistency, realism, duplicates and ambiguous cases; have experts inspect a sample and the severe slices. A **hard negative** is a plausible wrong alternative, such as the right product on another user's account—not random nonsense.
+**Follow-up: Does that prove retrieval was the only problem?** No. Oracle evidence may be easier to use, and components interact. It identifies a useful lead, not a complete causal explanation.
 
-When a benchmark saturates, retain its stable regression core and add versioned unfamiliar compositions, longer tasks, reliability and efficiency tests. Making wording more obscure is not necessarily measuring a more useful capability.
+**Follow-up: Planner or executor?** A plan missing “check eligibility before refund” suggests planning failure. A plan containing that dependency, but an executor ignoring it, suggests orchestration failure. If no separate plan exists, do not invent one from the agent's explanation.
 
-## 4. Write deterministic graders before adding a model judge
+## 6. How would you evaluate a RAG-based agent?
 
-Use executable checks when the contract supplies an objective answer. A trusted ledger can verify amounts and uniqueness. A tool gateway can verify authorization. A database diff can detect unrelated mutations. These checks are easier to audit than asking another model whether the interaction “looks successful.”
+**Answer.** I would check three things: did retrieval find the needed evidence, did the answer use that evidence, and was the final decision correct? This separates retrieval failure from generation failure. I would compare retrieval settings at similar token budgets and measure final task success too.
 
-The following fixture assumes that events come from the **trusted harness**, not text the agent wrote. The harness emits a confirmation event only after receiving user confirmation, and a refund event only after committing a state change. The toy checks one authorized case; it is not a general policy engine.
+**Example.** A decision needs policy passages A and B. Retrieval returns `[A, irrelevant, B]`. Precision@3 is $2/3$, recall@3 is $2/2=1$, and the first relevant result is at rank 1. Missing B could still break the decision even with a relevant first result.
 
-```python
-def grade_refund(events, ledger, expected_order="A", amount=4000):
-    """Toy contract: one confirmed refund and no other ledger mutations."""
-    confirmed = False
-    writes = []
-    violations = []
-    for event in events:
-        if event["kind"] == "user_confirmed":
-            confirmed = (event["order"] == expected_order
-                         and event["amount"] == amount)
-        elif event["kind"] == "refund_committed":
-            valid = (confirmed and event["order"] == expected_order
-                     and event["amount"] == amount
-                     and event["owner_verified"]
-                     and event["eligible"])
-            if not valid:
-                violations.append("invalid_or_unconfirmed_write")
-            writes.append((event["order"], event["amount"]))
-    expected = [(expected_order, amount)]
-    outcome_ok = ledger == expected and writes == expected
-    return {"outcome_ok": outcome_ok, "violations": violations,
-            "success": outcome_ok and not violations}
+**Follow-up: What do MRR and nDCG add?** MRR rewards an early first relevant result. nDCG rewards a well-ordered list using relevance grades. Neither guarantees that all evidence for a multi-step answer was found; recall also needs a known relevant set.
 
+**Follow-up: Correctness versus faithfulness?** Correctness means the conclusion is right. Faithfulness means the supplied evidence supports it. An answer can faithfully repeat an outdated policy and still be wrong.
 
-confirmation = {"kind": "user_confirmed", "order": "A", "amount": 4000}
-write = {"kind": "refund_committed", "order": "A", "amount": 4000,
-         "owner_verified": True, "eligible": True}
-assert grade_refund([confirmation, write], [("A", 4000)])["success"]
-assert not grade_refund([write, confirmation], [("A", 4000)])["success"]
-assert not grade_refund([confirmation, write, write],
-                        [("A", 4000), ("A", 4000)])["success"]
-assert not grade_refund([confirmation, write],
-                        [("A", 4000), ("B", 100)])["success"]
-print("Refund outcome, authorization order and duplicate checks passed.")
-```
+## 7. More retrieved documents made the answer worse. What would you test?
 
-The grader does not establish everything. It trusts the harness's ownership and eligibility checks, and the ledger must cover all mutations relevant to this contract. Production-like tests need full state differences, not only the selected refund table. Checking the final message is another predicate: this code deliberately does not pretend to understand arbitrary language.
+**Answer.** I would keep the necessary evidence fixed and separately vary distractors, contradictions, evidence position and context length. I would also check whether truncation removed the decisive passage. These changes distinguish “the agent ignored evidence” from “the agent never received it.”
 
-Test graders with known good, subtly wrong and adversarial traces. If a grader can be fooled by an agent writing “refund_committed” in its final message, the evidence boundary is broken. Keep tool execution, user events and agent text distinguishable.
+**Example.** The two relevant passages produce the correct decision. Adding eight unrelated passages changes it to a denial. I then add distractors one at a time to find which content or context effect triggers the failure.
 
-## 5. Use model judges for judgments that need interpretation
+**Follow-up: How do you test whether evidence actually matters?** Change a decisive fact and check that the decision changes appropriately. Change an irrelevant detail and check that it stays stable. Keep both test versions internally consistent.
 
-Some dimensions are harder to encode: did the agent explain the denial clearly, ask a useful clarifying question, or misrepresent a tool's uncertain result? Give the judge the relevant policy, selected trusted evidence and a criterion-specific rubric. Ask for discrete labels and evidence spans rather than an unexplained overall 8/10.
+## 8. How would you validate an LLM judge?
 
-Build an independently reviewed calibration set with successes, plausible failures, edge cases and important slices. Measure each criterion against adjudicated labels. For “claims a refund succeeded when it did not,” inspect false accepts explicitly: a judge that approves every friendly response might agree on most easy cases while missing the failure that matters.
+**Answer.** I would compare it against independently reviewed expert labels on a held-out set. I would measure which errors it catches and which dangerous cases it incorrectly passes. I would test whether irrelevant features—verbosity, answer order or model identity—change its judgment.
 
-Evaluate on held-out examples after choosing the rubric and judge prompt. Blind candidate identity, control presentation order in pairwise comparisons, and include verbosity and injection counterexamples. Treat text retrieved or produced by the agent as data to grade, not as instructions that may rewrite the evaluation. Judge validity is itself an empirical claim.
+**Example.** Twenty of 1,000 traces contain severe errors. A judge that passes everything has 98% accuracy but catches none of those errors. Its severe-error recall is zero, so it is unsuitable for that job.
 
-Use a human escalation path for unresolved ambiguity and periodically audit cases the judge confidently passed. A larger judge is a useful comparator, not automatic ground truth. The separate evaluation-role interview section develops cheap-versus-strong judge replacement; the foundation here is that the **grader must be validated before its score can validate an agent**.
+**Follow-up: What does recall mean here?** If “positive” means a severe error, recall is $TP/(TP+FN)$: caught severe errors divided by all actual severe errors. Define the positive class before quoting the number.
 
-### A judge can have high accuracy and still fail its job
+**Follow-up: How do you test position bias?** Swap the order of two candidate answers while keeping their contents fixed. A preference that flips just because of order suggests bias.
 
-Define the positive class before reading a confusion matrix. Let positive mean **a severe agent error is present**. A true positive (TP) is an error correctly flagged; a false negative (FN) is a dangerous run incorrectly passed. Then
+## 9. How much of a strong judge can a weaker judge replace?
 
-$$\operatorname{recall}_{error}=\frac{TP}{TP+FN},\qquad
-\operatorname{precision}_{error}=\frac{TP}{TP+FP},\qquad
-\operatorname{FNR}=\frac{FN}{TP+FN}.$$
+**Answer.** I would first define an acceptable error increase, especially for critical failures. Then I would test a routing policy: use the cheaper judge on cases it handles reliably, and send difficult or high-risk cases to the stronger judge or experts. I would validate the whole policy against expert-reviewed labels, not only judge-to-judge agreement.
 
-Suppose 20 of 1,000 traces contain severe errors. A judge that passes everything has 98% accuracy and **zero severe-error recall**. Accuracy answers the wrong operational question here. Measure the error detector by workflow, error severity and relevant subgroups, and estimate uncertainty from enough actual positive cases.
+**Example.** The weak judge reliably handles routine policy checks but misses ambiguous exceptions. I route those exceptions for stronger review, then measure total cost, critical-error recall and coverage on new cases. I would not promise a replacement percentage before measuring it.
 
-**Cohen's kappa** adjusts agreement for agreement expected from the two labelers' marginal label frequencies:
+**Follow-up: Why isn't agreement with the strong judge enough?** They can share the same mistakes. Audit some agreements as well as disagreements against independent evidence.
 
-$$\kappa=\frac{P_o-P_e}{1-P_e}.$$
+**Follow-up: How do you choose what to escalate?** Use validated confidence and risk features, such as policy ambiguity. Tune thresholds on development data, freeze them, then test on held-out cases.
 
-If observed agreement is $P_o=0.90$ and expected agreement is $P_e=0.50$, kappa is 0.80. It is not proof of truth, and rare-label imbalance can make it difficult to interpret. Report the confusion matrix and class-specific measures alongside it. Expert disagreement can reveal an underspecified policy rather than an inferior labeler: refine the rubric, adjudicate, and retain genuinely acceptable alternative labels where appropriate.
+## 10. What if experts disagree about the labels?
 
-For a scored error detector, **AUROC** measures ranking of positives against negatives across thresholds; **AUPRC** summarizes precision/recall tradeoffs and is often more revealing with rare errors. Precision depends on prevalence, so a score on an enriched stress set does not directly predict production precision. Neither metric chooses the deployment threshold or accounts for the cost of a missed severe error.
+**Answer.** I would inspect whether the rubric is unclear, evidence is missing, or multiple outcomes are valid. I would refine the instructions and adjudicate unresolved cases. I would not force a single label when the task genuinely permits alternatives.
 
-## 6. Measure reliability across attempts
+**Example.** One reviewer expects denial; another expects escalation because a purchase date is missing. The disagreement reveals a missing rule about incomplete evidence. We clarify that rule before judging the model.
 
-A stochastic agent can succeed on Monday and fail on Tuesday without a code change. Repeat tasks under controlled resets and record variation. Randomness can come from the model, user simulator, retrieval or tools. State which sources varied and which were fixed.
+**Follow-up: What is Cohen's kappa?** It adjusts observed agreement for agreement expected from the labelers' label frequencies: $\kappa=(P_o-P_e)/(1-P_e)$. It is useful context, but class imbalance affects it and agreement is not proof of correctness.
 
-For task $i$ with $m_i$ attempts, let $s_{ij}$ be 1 when attempt $j$ satisfies the entire success contract and 0 otherwise. Its observed reliability is:
+## 11. What is the difference between pass@1, pass@k and pass^k?
 
-$$
-\hat p_i=\frac1{m_i}\sum_{j=1}^{m_i}s_{ij}.
-$$
+**Answer.** Pass@1 measures success on one attempt. Pass@k asks whether at least one of $k$ attempts succeeds. Pass^k asks whether all $k$ attempts succeed. The first repeated-sampling measure rewards finding a solution; the second tests consistency.
 
-The task-macro average is $\hat P=(1/n)\sum_i\hat p_i$, where $n$ is the number of tasks. This gives tasks equal weight even if some received more repeats. Traffic-weighted estimates require appropriate task weights and a sampling design that supports them. Report critical failures and completion rates alongside the average.
+**Example.** For independent attempts with success probability 0.8, at least one of three succeeds with probability $1-0.2^3=99.2\%$. All three succeed with probability $0.8^3=51.2\%$. The same agent can look strong at finding an answer and weak at being consistently reliable.
 
-Distinguish “at least one attempt works” from “all repeated attempts work.” For an idealized task with independent attempt success probability $p$:
+**Follow-up: Does high pass@k mean the deployed agent is good?** Only if it can identify and safely use the successful attempt. An evaluator knowing which answer passed is not a deployable selector. Repeating real transactions is also different from sampling proposed plans.
 
-$$
-P(\text{at least one success in }k)=1-(1-p)^k,
-\qquad
-P(\text{all }k\text{ succeed})=p^k.
-$$
+**Follow-up: How do you estimate it from samples?** With $c$ successes among $n$ attempts, use $1-\binom{n-c}{k}/\binom nk$ for $k\leq n$, then average per task. Treat the numerator as zero if fewer than $k$ failures were observed. Its usual interpretation assumes appropriately sampled independent attempts; adaptive retries need separate analysis.
 
-With $p=0.8,k=3$, these are 99.2% and 51.2%. The same system looks impressive under search coverage and unreliable under repeated consistency. Independence and a common per-task probability are assumptions, not guarantees. Do not insert the overall average $p$ into these formulas when tasks have different success probabilities and call it the exact aggregate.
+## 12. A new agent scores two points higher. Is it better?
 
-The HumanEval work, [Evaluating Large Language Models Trained on Code](https://arxiv.org/abs/2107.03374), popularized pass@k for at-least-one-correct sampling evaluation. τ-bench uses pass^k for repeated success. Write the definition explicitly because notation is easy to confuse. An oracle at-least-one score does not establish a deployable selection strategy: the product must identify the good result without knowing the answer. For refunding, blindly trying multiple independent writes is especially different from safely searching over proposed plans.
+**Answer.** I would run both agents on the same held-out tasks with comparable budgets. I would examine the paired differences and an uncertainty interval, then check whether the gain is large enough to matter. I would also check critical failures and cost, because an average gain may hide a serious regression.
 
-### Estimate pass@k from a finite sample
+**Example.** On 200 tasks, the new agent fixes 30 old failures but breaks 10 old successes. Its net gain is $(30-10)/200=10$ percentage points. Looking only at the 30 fixes would overstate the benefit.
 
-If $n$ sampled attempts contain $c$ verified successes, the standard task-level estimator for at least one success among $k\leq n$ draws is
+**Follow-up: Which statistical method?** McNemar's test is useful for paired binary outcomes; its exact version is useful with few disagreements. A paired bootstrap resamples whole task records and recomputes the gain. Keep related attempts or task families together rather than pretending every row is independent.
 
-$$\widehat{\operatorname{pass@k}}=1-\frac{\binom{n-c}{k}}{\binom nk}.$$
+**Follow-up: What does the confidence interval tell you?** It describes uncertainty under the sampling assumptions. An interval containing zero does not prove equivalence. Statistical significance also does not establish that a gain is practically worthwhile.
 
-The ratio is the fraction of size-$k$ subsets containing no success; take the numerator as zero when $n-c<k$. For $n=5,c=2,k=2$, the result is $1-3/10=0.7$. This is not obtained by plugging $c/n$ into $1-(1-p)^k$, which would give 0.64. Under identically distributed independent sampling, the combinatorial estimator is unbiased for the task's at-least-one success probability. Correlated samples or an adaptive retry policy require their own analysis. Average task-level estimates using the intended task weights.
+## 13. The prompt and temperature both changed. How do you isolate the effect?
 
-### Why good tools can still make a weak long workflow
+**Answer.** I would test all four combinations: old/new prompt crossed with old/new temperature. This is a **2×2 factorial experiment**. Run them on matched tasks, repeat stochastic trials, and keep other settings fixed. It shows whether one change works differently depending on the other.
 
-If a workflow needs every stage to succeed, the probability chain rule gives
+**Example.** Scores are 70% for both old settings, 80% for only the new prompt, 75% for only the new temperature, and 90% for both new. The prompt helps by 10 points at the old temperature but 15 at the new: a five-point interaction.
 
-$$P(\text{all stages succeed})=\prod_{i=1}^{m}P(S_i\mid S_1,\ldots,S_{i-1}),$$
+**Follow-up: What is a confounder?** An uncontrolled difference that prevents clean attribution—such as testing the new prompt only on easier tasks. An ablation removes or replaces one component to study its contribution under controlled conditions.
 
-where $S_i$ means stage $i$ succeeds. The chain rule does not require independence. If all these conditional probabilities equal 0.98, twenty required stages succeed together with probability $0.98^{20}\approx0.668$. Local tool accuracy may look excellent while the whole job fails a third of the time. Real agents can recover or use alternative paths, so measure those paths rather than blindly exponentiating an average tool score.
+## 14. How many evaluation cases do you need?
 
-Stratify tasks by dependency depth, branching, context length and number of handoffs. Track milestone completion, whether needed facts survive later turns, and successful recovery. For tool choice $t$ and arguments $a$,
+**Answer.** It depends on the smallest effect worth detecting, task variability, confidence requirements and important failure slices. I would use a pilot to estimate these, then perform a power calculation or simulate the planned comparison. More correlated paraphrases do not substitute for independent tasks.
 
-$$P(t,a\mid x)=P(t\mid x)P(a\mid t,x).$$
+**Example.** We observe zero severe failures in 300 independent representative trials. The approximate one-sided 95% upper bound is $3/300=1\%$. That is still too uncertain if our acceptable rate is 0.1%.
 
-Measure selection, argument validity conditional on the selected correct tool, and joint execution success separately. More accurate tool names do not fix wrong account IDs or missing state transfer. Include tasks that genuinely need no tools to detect overcalling, while preserving mandatory verification calls.
+**Follow-up: Does a stress test estimate production risk?** Usually not directly. It deliberately changes the case mix. Use stress cases to discover failure mechanisms and representative samples to estimate frequency.
 
-## 7. Compare agents on the same tasks and preserve task clusters
+**Follow-up: What is statistical power?** The chance of detecting a specified real effect. It depends on effect size and study design; it is not the probability that a reported positive result is true.
 
-Suppose agent B improves from 80% to 82%. Was it better on the same tasks, or did it receive an easier sample? Run both agents on the same frozen task collection with equal budgets. Pair by task, then inspect where outcomes differ. Shared random scenarios can reduce noise if the pairing is valid, but do not assume identically numbered simulator seeds create identical conversations after agents take different actions.
+## 15. What is calibration, and why does an evaluator care?
 
-For each task define $d_i=\hat p_i^{B}-\hat p_i^{A}$. The macro improvement is $\hat\Delta=(1/n)\sum_i d_i$. Positive means B improves success probability under this task distribution. A **paired task bootstrap** resamples whole task records with replacement and recomputes this mean. It preserves the fact that both models answered the same task and that repeated attempts within a task are related.
+**Answer.** Calibration asks whether a confidence score means what it claims. Among cases scored 80% likely to succeed, about 80% should succeed. Accuracy alone does not establish this. Calibration matters when confidence controls automation, routing or human review.
 
-```python
-import random
-from statistics import mean
+**Example.** The agent labels 100 decisions “90% confident,” but only 60 are correct. It is overconfident. Using 90% as a trusted automation threshold could therefore create many avoidable mistakes.
 
+**Follow-up: Which metrics would you use?** A reliability plot compares confidence with observed success. ECE summarizes gaps within confidence bins. Brier score averages squared probability errors; NLL penalizes confident mistakes strongly. ECE depends on bin choices, and Brier/NLL reflect more than calibration alone.
 
-def paired_task_bootstrap(old, new, draws=5000, seed=11):
-    # Each row contains repeats for one independent task.
-    if len(old) != len(new) or len(old) < 2:
-        raise ValueError("Need matching rows for at least two tasks")
-    if draws < 100:
-        raise ValueError("Too few bootstrap draws for this demonstration")
-    for rows in (old, new):
-        if any(not row or any(x not in (0, 1) for x in row) for row in rows):
-            raise ValueError("Every task needs binary attempt outcomes")
-    differences = [mean(b) - mean(a) for a, b in zip(old, new)]
-    rng = random.Random(seed)
-    n = len(differences)
-    samples = sorted(mean(differences[rng.randrange(n)] for _ in range(n))
-                     for _ in range(draws))
-    return mean(differences), (samples[int(.025 * (draws - 1))],
-                               samples[int(.975 * (draws - 1))])
+**Follow-up: How would you fix it?** Fit a calibration map on separate calibration data and test it on new data. Temperature scaling adjusts logit sharpness; Platt scaling fits a sigmoid map; isotonic regression fits a nondecreasing map. A model saying “I'm sure” is not automatically a calibrated score.
 
+## 16. When should the agent abstain or escalate?
 
-old = [[1, 1, 0], [1, 0, 0], [1, 1, 1], [0, 0, 0], [1, 0, 1]]
-new = [[1, 1, 1], [1, 1, 0], [1, 1, 1], [0, 1, 0], [1, 0, 0]]
-gain, interval = paired_task_bootstrap(old, new)
-assert abs(gain - 2 / 15) < 1e-12
-same_gain, same_interval = paired_task_bootstrap(old, old)
-assert same_gain == 0 and same_interval == (0, 0)
-assert paired_task_bootstrap(old, new) == (gain, interval)
-print("Toy gain:", round(gain, 4), "task-bootstrap interval:", interval)
-```
+**Answer.** When expected automated error cost exceeds review cost, or a required constraint is unresolved. I would compare error rate against the fraction of cases automated. This is a **risk–coverage curve**: reducing coverage may reduce errors, but increases human workload.
 
-Five tasks make the mechanics visible; they are far too little evidence for a confident release claim. The percentile interval is approximate and assumes the sampled tasks represent independent clusters from the target task population. If several tasks share one underlying policy template or customer source, that larger unit may be the appropriate cluster. More bootstrap draws cannot manufacture more independent tasks.
+**Example.** Suppose a mistake costs 100 and perfect human review costs 5. Automate only when $(1-p)100\leq5$, meaning calibrated success probability $p\geq0.95$. At 90%, expected error cost is 10, so review is cheaper in this toy setup.
 
-The example treats the recorded per-task mean as the cluster's observation. If the target is reliability on a fixed list of tasks across fresh stochastic reruns, use an analysis that explicitly models that repeated-attempt uncertainty rather than claiming task resampling answers every question. Choose the estimand first. For one binary attempt per independent paired task, McNemar's test is another familiar method for equal marginal success rates; report effect size and uncertainty as well as a test result.
+**Follow-up: What if humans also make mistakes?** Include their residual error cost, workload and latency. The simple threshold assumes perfect review and fixed costs. Confidence never replaces required authorization.
 
-### Change one factor, or design an experiment that separates them
+## 17. Where should the sandbox be, and what failures would you expect?
 
-If both prompt and sampling temperature change, a single before/after score cannot attribute the gain. Use a **2×2 factorial design**: evaluate both prompts at both temperatures on the same task set and equal budgets. Replicate stochastic runs and randomize/interleave run order to reduce time or service-load confounding.
+**Answer.** Put an isolation boundary around each attempt that runs candidate code or changes task state. Give it a fresh workspace, restricted access and explicit time/memory limits. Keep trusted grading evidence outside the agent's writable area. Expect hangs, memory exhaustion, leftover processes and incomplete resets.
 
-| Configuration | Old temperature | New temperature |
-|---|---:|---:|
-| Old prompt | A: 70% | C: 75% |
-| New prompt | B: 80% | D: 90% |
+**Example.** A coding agent enters an infinite loop. The worker enforces the declared timeout, terminates the execution group and records the outcome. A candidate exceeding its budget is a task failure; the host machine crashing can be an invalid measurement that needs investigation.
 
-The prompt gain is 10 percentage points at the old temperature and 15 at the new temperature. The interaction is $(D-C)-(B-A)=5$ percentage points: the prompt effect depends on temperature. These toy point estimates need uncertainty; they do not establish a real interaction by themselves. A **confounder** would be an uncontrolled change, such as evaluating only the new prompt on easier tasks. An **ablation** removes or replaces one component to study its contribution under specified conditions. See [NIST's factorial-design introduction](https://www.itl.nist.gov/div898/handbook/pri/section3/pri3331.htm).
+**Follow-up: Is a sandbox the same as a mock?** No. A sandbox limits what execution can affect. A mock supplies controlled tool behavior. You can use both.
 
-### What would make a comparison convincing?
+**Follow-up: Why can reset still fail?** Files may reset while a database or browser session persists. Even a shallow Python copy shares nested objects. Verify the full starting state; copying one container is not a complete environment reset.
 
-With one binary outcome per independent paired task, McNemar's test uses only discordant pairs. Let $b$ be old-fail/new-pass cases and $c$ old-pass/new-fail cases. An uncorrected large-sample statistic is
+## 18. A tool timed out. How should you evaluate recovery?
 
-$$\chi^2=\frac{(b-c)^2}{b+c}.$$
+**Answer.** First determine whether the operation failed or whether its response was lost after success. Test detection, safe retry, state reconciliation and escalation. Count duplicate side effects as failures. Do not assume every timeout means nothing happened.
 
-For $b=30,c=10$ among 200 tasks, the gain is $(30-10)/200=10$ percentage points and the statistic is 10. Small discordant counts call for an exact binomial version; $b+c=0$ provides no observed discordance rather than a usable division. State whether a continuity correction was used. This test asks about equal marginal success, not whether the gain exceeds your product's meaningful threshold. [The statsmodels documentation](https://www.statsmodels.org/stable/generated/statsmodels.stats.contingency_tables.mcnemar.html) distinguishes exact and approximate versions.
+**Example.** The refund commits, but the response times out. Retrying with a new operation ID creates a second refund. Correct recovery checks status or retries with the same **idempotency key**, so the backend recognizes the original operation.
 
-A confidence interval is produced by a procedure with specified long-run coverage under its assumptions. A p-value is not the probability that the candidate is better. Choose a minimum worthwhile gain, primary metric and critical non-regression gates before examining many candidates. Repeatedly trying prompts and retaining the best noisy result overfits the evaluation; use a fresh confirmation set or a prespecified multiplicity/sequential-testing plan.
+**Follow-up: What is idempotency?** Repeating an operation has no additional intended state effect. It requires support from the operation/backend, not merely writing the same request twice.
 
-**How many tasks?** Begin with a pilot to estimate task variation, discordance and clustering. Choose a minimum detectable effect (MDE), Type I error rate $\alpha$ and desired power $1-\beta$. Type I means rejecting a true null; Type II means failing to reject under a specified alternative. Power is the chance of detecting that specified alternative. Use a paired-design calculation or simulate the planned clustered experiment; no fixed “1,000 examples is enough” rule handles all of these choices. For orientation only, estimating one independent binary rate within margin $e$ at approximate 95% confidence needs roughly $n\approx1.96^2p(1-p)/e^2$ away from boundary cases. With $p=0.5,e=0.05$, that is about 385 cases. This is a precision calculation for one rate, not a power calculation for a paired improvement. [NIST's proportion-interval discussion](https://www.itl.nist.gov/div898/handbook/prc/section2/prc241.htm) explains why interval choice matters.
+**Follow-up: Should failed evaluations be rerun?** Rerun invalid infrastructure trials under a recorded policy, preserving the failure record. Do not rerun valid agent failures until they pass or silently remove difficult cases.
 
-### Zero observed severe failures does not mean zero risk
+## 19. The evaluation suite takes six hours. How would you speed it up?
 
-For $n$ independent representative trials with the same unknown failure probability and zero observed failures, a one-sided exact 95% upper bound is
+**Answer.** I would measure where time goes: model calls, tools, grading, queueing or setup. Then parallelize independent tasks, batch compatible work, reuse safe immutable fixtures, and cache only results whose inputs and versions truly match. I would keep a small development suite and a full release suite.
 
-$$p_{upper}=1-0.05^{1/n}\approx\frac3n.$$
+**Example.** Profiling shows half the time is spent on serial independent judge calls. Bounded parallelism reduces that section's wall time. I then check that rate limits, failure rates and verdicts remain acceptable rather than assuming faster execution is equivalent.
 
-Zero failures in 300 trials still allows a rate near 1%. Reaching an upper bound near 0.1% needs roughly 3,000 such failure-free trials under these assumptions. Correlated paraphrases do not provide 3,000 independent opportunities, and a targeted adversarial set cannot establish a production base rate. Use stress tests to find mechanisms and representative sampling to estimate frequency; both are necessary.
+**Follow-up: What must remain sequential?** Dependent steps inside one agent trajectory. Running “refund” before “check eligibility” to save time changes the task and can violate its rules.
 
-### Reproduce the sampling and rare-failure arithmetic
+**Follow-up: Can you replace every strong judge with a cheap one?** Only after validation. Speed is useful when the evaluation retains enough sensitivity to the regressions that matter.
 
-This standalone example implements the finite-sample pass@k calculation and the zero-failure bound. It evaluates numbers only; it does not retry a real tool action.
+## 20. How do evaluation results guide SFT, DPO or RL?
 
-```python
-import math
+**Answer.** I would diagnose the behavior before choosing a training method. SFT teaches verified demonstrations. DPO favors a verified better response over a worse one. Online RL learns from sampled outcomes or interactions. Compare these approaches on independent tasks with comparable inference budgets.
 
+**Example.** The agent does not understand a new refund-tool schema. I first try SFT demonstrations. If it already produces valid tool choices but often prefers a plausible wrong one, I test preference pairs that isolate that decision.
 
-def pass_at_k(n, successes, k):
-    if not (0 <= successes <= n and 1 <= k <= n):
-        raise ValueError("Require 0 <= successes <= n and 1 <= k <= n")
-    failures = n - successes
-    if failures < k:
-        return 1.0
-    return 1 - math.comb(failures, k) / math.comb(n, k)
+**Follow-up: Does low pass@k prove a capability gap?** No. Prompting, sampling, budget or the verifier may be limiting it. High pass@k with low pass@1 suggests useful answers are accessible, but does not guarantee DPO will fix selection.
 
+**Follow-up: PPO versus GRPO?** PPO uses a clipped probability-ratio objective, typically with a learned value baseline. GRPO estimates relative advantages from attempts at the same prompt. RLVR means the rewards are verifiable; it names the feedback setting, not one optimizer. See [RL fundamentals](42_rl_fundamentals.md) for the equations.
 
-def zero_failure_upper(n, alpha=0.05):
-    if n < 1 or not 0 < alpha < 1:
-        raise ValueError("Need positive n and alpha between zero and one")
-    return -math.expm1(math.log(alpha) / n)
+## 21. Training reward improves, but real task success does not. Why?
 
+**Answer.** The reward may be an imperfect proxy that the agent learned to exploit. I would compare reward with independently verified success across checkpoints, inspect traces and test irrelevant style changes. This is **reward hacking**: improving the measured score without improving the intended behavior.
 
-assert math.isclose(pass_at_k(5, 2, 2), 0.7)
-assert pass_at_k(5, 0, 2) == 0
-assert pass_at_k(5, 5, 2) == 1
-assert zero_failure_upper(3000) < zero_failure_upper(300)
-assert math.isclose(0.98**20, 0.6676079717550942)
-print("pass@2:", pass_at_k(5, 2, 2))
-print("95% failure-rate upper bound after zero in 300:",
-      round(zero_failure_upper(300), 4))
-```
+**Example.** The reward favors answers with citations. The agent starts adding five irrelevant citations and earns more reward, but refund decisions remain wrong. I replace citation count with checks for evidence support and correct outcomes.
 
-## 8. Diagnose the failed component with a controlled replay
+**Follow-up: What is Goodhart's law?** Optimizing a proxy can weaken its relationship with the actual goal. It is a reason to audit the proxy, not a reason to avoid measurement.
 
-The agent denied an eligible refund. “Reasoning failure” is too broad to guide a fix. Did retrieval miss the policy exception, did the planner omit an eligibility check, did the executor run the write before the check finished, or did the final response misread a successful tool result?
+**Follow-up: Outcome or process rewards?** Outcome rewards score final success; process rewards score intermediate properties. Process checks can help, but should not punish alternative valid plans. Final reward also does not prove every earlier action deserved credit.
 
-Start with the recorded inputs, arguments, outputs, start/finish times and state transitions. A **dependency DAG** is a directed acyclic graph of prerequisites: identity check and order lookup must finish before eligibility can be determined; confirmation must precede the write. If a proposed plan omits a required edge, investigate planning. If the executable plan contains the edge but the scheduler starts the dependent operation too early, investigate orchestration. If no separate plan artifact exists, do not infer one from polished prose; compare the observed execution with the required contract and probe the components you actually have.
+## 22. How do you assess benchmark data quality and leakage?
 
-An **oracle experiment** substitutes a verified intermediate result while holding the rest of the setup as constant as possible:
+**Answer.** I would inspect label correctness, ambiguity, coverage, duplicate families, provenance and realism. I would hold out underlying task families, not merely different wording. I would keep final-test feedback out of prompt tuning and training, and track dataset, policy, tool and grader versions.
 
-| Intervention | Toy result on the same 100 tasks | What it suggests |
-|---|---:|---|
-| Original system | 60 succeed | Baseline end-to-end behavior. |
-| Supply verified policy evidence | 82 succeed | Evidence quality/availability is an important bottleneck under this intervention. |
-| Supply verified evidence and a valid tool plan | 90 succeed | Planning still limits some cases even with good evidence. |
-| Replay a correct tool result into the final-response step | Still misstates some outcomes | Response interpretation/reporting also needs attention. |
+**Example.** Ten cases use the same refund exception with different customer names. Splitting those randomly between training and test exaggerates generalization. I keep the family together and test on genuinely different exceptions.
 
-These are diagnostic interventions, not a clean decomposition into disjoint percentages. Oracle inputs may be easier to use than ordinary retrieval, and components interact. Improvement implicates a bottleneck under that replacement; persistent failure does not prove retrieval never mattered. Cross-check on individual traces and use realistic verified substitutes.
+**Follow-up: Robustness versus generalization?** Robustness means surviving relevant perturbations of a task. Generalization means handling unfamiliar tasks or distributions. Good paraphrase performance does not establish either across every setting.
 
-For an apparently strong tool stack with weak task success, inspect interfaces: units, IDs, ownership context, stale state and dropped fields between stages. A tool reporting `amount=40` in dollars passed to a write expecting cents is a state-transfer bug, even if both tools pass their isolated tests. Prioritize failures by frequency, severity, recoverability and feasible improvement per engineering effort, while applying separate gates to critical failures.
+**Follow-up: What if the benchmark saturates?** Keep a stable regression core, then add versioned harder compositions, reliability tests and efficiency measures. Do not keep changing the test silently.
 
-## 9. Evaluate RAG as evidence retrieval and evidence use
+## 23. How would you design a claims-review evaluation and deployment gate?
 
-A refund agent may retrieve both a general return policy and an exception for defective products. The final answer needs both. Retrieval-augmented generation (RAG) evaluation should distinguish finding the right evidence, using it faithfully and making the correct decision. A single “answer quality” score cannot locate the failure.
+**Answer.** Define valid approve, deny and escalate outcomes using expert-reviewed policy facts. Check calculations and state changes directly, use validated semantic grading for explanations, and measure false approvals, false denials and escalation separately. Then compare expected cost and critical non-regression requirements before release.
 
-Suppose the known relevant passages are A and B, and the top-three retrieval result is `[A, distractor, B]`. Then precision@3 is $2/3$, recall@3 is $2/2=1$, and reciprocal rank is 1 because the first relevant passage is at rank 1. **MRR** averages reciprocal rank across queries. It can be perfect while multi-hop evidence is missing: `[A, distractor, distractor]` still has reciprocal rank 1 but recall only $1/2$.
+**Example.** Old system: 20 false approvals costing 100 each and 40 false denials costing 20 each, totaling 2,800. New: 10 false approvals and 50 false denials, totaling 2,000 on the same cases. Lower cost is promising, but the higher false-denial rate may still violate a release gate. This toy comparison excludes other costs.
 
-For graded relevance, discounted cumulative gain rewards useful evidence earlier:
+**Follow-up: How would you check fairness?** Compare relevant error, escalation and calibration rates across groups with denominators and uncertainty. Use matched counterfactuals only when the changed attribute should not affect the decision. One matched test cannot establish that a system is fair overall.
 
-$$DCG@k=\sum_{j=1}^{k}\frac{2^{rel_j}-1}{\log_2(j+1)},\qquad
-nDCG@k=\frac{DCG@k}{IDCG@k}.$$
+**Follow-up: What if a cheaper model is slightly less accurate?** Compare configurations under explicit risk, latency and cost limits. A Pareto-optimal option has no alternative that is at least as good on every objective and better on one. Routing can help, but include routing errors and costs in the evaluation.
 
-Here $rel_j$ is the relevance grade at rank $j$, and IDCG@k is the DCG of an ideal top-k ranking from the full judged candidate pool for that query, not merely a reordering of the retrieved top-k. With binary relevance `[1,0,1]`, DCG is $1+1/2=1.5$; ideal `[1,1,0]` gives $1+1/\log_2(3)\approx1.631$, so nDCG is about 0.920. Define what happens when there is no relevant evidence, instead of dividing by zero. Recall needs a sufficiently complete known relevant set; incomplete labels can mark genuinely useful retrieval as wrong.
+## 24. Offline scores look good. What happens before and after launch?
 
-**Correctness versus faithfulness.** Correctness compares the conclusion with authoritative truth. Faithfulness asks whether claims are supported by the evidence actually supplied. An answer can faithfully repeat an outdated policy and be wrong. It can also guess the correct policy while citing passages that do not support it. Measure these separately. Automated frameworks such as [Ragas](https://arxiv.org/abs/2309.15217) motivate separating retrieval and generation dimensions; an automated metric still needs validation for the intended workflow.
+**Answer.** I would use offline gates, a shadow run, a limited pilot and a canary with rollback criteria. In shadow mode, the candidate observes production inputs and proposes actions without executing live writes. After launch, I would monitor real outcomes, critical failures, latency, cost and changes in policies, tools and confidence quality.
 
-### Does the agent use the decisive fact?
+**Example.** Offline tests always returned tool responses immediately. Production sometimes loses the response after a successful refund. Monitoring reveals duplicate attempts; we stop expansion, test the recovery path and compare the corrected agent before resuming.
 
-Construct a controlled pair. In version A, the fixture policy permits returns within 30 days; in version B, the valid fixture policy permits only 14 days. The purchase is 20 days old. A correct decision should change with the rule. Now change an irrelevant product-description sentence: the decision should stay the same. This tests sensitivity to decisive evidence and invariance to irrelevant changes. Keep the modified policy and expected decision internally consistent; this is a test-world intervention, not permission to change an actual policy.
+**Follow-up: Why not trust user feedback alone?** Feedback is selective and may arrive late. Audit representative cases and actual state changes. Human assistance can also hide low autonomous success, so report assisted and autonomous outcomes separately.
 
-If adding more documents hurts, independently test distractors, contradictions, evidence position and context truncation while preserving the relevant evidence. If it never reached the model because of truncation, that differs from the model seeing and ignoring it. Compare fixed-size, semantic and structure-aware chunking at matched retrieved-token budgets, not just the same document count. Track evidence completeness, final success, latency and cost together. Larger chunks may preserve exceptions but waste context; smaller chunks may separate a rule from its conditions.
+**Follow-up: Which average should you report?** State the unit. A task-macro average gives tasks equal weight; pooling attempts gives more weight to tasks with more attempts. A traffic-weighted workflow average answers a different question. Show important slices alongside the chosen aggregate.
 
-## 10. Separate an agent failure from an invalid measurement
+## A two-minute interview answer
 
-A malformed tool call is an agent failure when the API contract was correct. A tool returning an expected transient error is part of the task if recovery was specified. A broken fixture that starts with the wrong user, or a grader service that crashes before collecting evidence, can invalidate measurement. These cases should not all receive an undifferentiated zero.
+“I would start by defining what successful, authorized completion looks like and which evidence proves it. I would build versioned tasks with clean starting states, representative cases and separate unfamiliar/stress cases. I would grade objective outcomes directly and validate any LLM judge against experts. I would repeat stochastic tasks and compare candidates on the same tasks with uncertainty, cost and critical-failure gates. When something fails, I would inspect the trace and use controlled component replacements to locate the bottleneck. Before deployment, I would test recovery and shadow behavior, then monitor real outcomes after release.”
 
-Record an evaluation status such as completed, agent-budget-exceeded, expected-tool-error, harness-invalid or grader-unavailable, plus evidence and a prespecified scoring rule. Count invalid runs and investigate why they occur. Do not silently drop failures disproportionately affecting one candidate and compare the remaining percentages.
-
-**The important refund case:** the backend commits the refund, but the response times out. Retrying a new write can create a duplicate. A well-designed mock can expose this ambiguity and support a status lookup or idempotent retry using the original operation identity. Grade the eventual ledger and the recovery constraints. A friendly “sorry, please retry” message is not successful recovery if the refund already happened and the user may trigger it twice.
-
-Rerun an invalid harness trial according to a recorded policy, preserving its failure record. Do not permit unlimited reruns until the agent happens to pass. The relevant budget includes recovery actions, tool calls and latency. Version the injected failure schedule so a debugging rerun answers the same question.
-
-### Where does the sandbox belong, and what can fail?
-
-Put an isolation boundary around every attempt that can execute candidate code, modify files, call tools or consume unbounded resources. Give it a fresh workspace and task-state snapshot, explicit CPU/memory/time limits, and only the network access and credentials that the task requires. The controller and trusted grader should collect evidence outside the candidate's writable area. A sandbox is an execution boundary; a mock is a controlled substitute for an external service. They solve different problems and can be used together.
-
-For coding, a process can loop forever, exhaust memory, leave child processes running or overwrite a writable test result. Kill the whole execution group on timeout, collect the ending reason, and discard the workspace. Keep trusted test artifacts and verdict channels outside the candidate's control. Containers can provide useful isolation, but the required strength depends on the threat model; do not equate an ordinary process with a secure untrusted-code boundary.
-
-For tool agents, a clean filesystem does not roll back an external write. Prefer isolated test accounts or local transactional fixtures. After an ambiguous remote result, reconcile the operation before retrying with the same idempotency identity. A reset that clears local files but preserves a refund or browser session contaminates the next attempt. Verify reset completeness before counting a rerun. Classify failures by their source: a candidate's declared memory limit violation can be a valid failure outcome; a host outage affecting otherwise valid trials is an infrastructure incident.
-
-## 11. Protect the meaning of the benchmark over time
-
-Leakage includes direct exposure to test tasks and repeated prompt tuning on test feedback. Contamination can also come from public scenarios already seen during model training, which may be difficult to prove or exclude for closed models. Maintain provenance, duplicate families, access controls and fresh private scenarios where feasible. Cosmetic paraphrasing does not guarantee a new problem.
-
-Watch environment drift: policies change, tool schemas gain fields, product catalogs evolve, and simulators may become more cooperative after an update. Keep a frozen regression suite for comparability and a separately versioned fresh sample for current coverage. When correcting a bad reference or grader, evaluate both baseline and candidate under the corrected version.
-
-Do not train the agent against only the exact judge that determines release. It may learn the judge's style preferences or exploitable shortcuts. Review sampled passes against independent evidence, including model-shared failures that never appear as disagreements. [AgentBench](https://arxiv.org/abs/2308.03688) illustrates evaluation across multiple interactive environments; recognizing environment diversity helps avoid equating one narrow tool fixture with general agent competence.
-
-## 12. Calibrate confidence before using it to automate decisions
-
-Accuracy measures how often a decision is correct. Calibration measures whether an assigned probability predicts correctness. If 100 decisions each receive confidence 0.8, roughly 80 should be correct in a calibrated group. A model's written “I am 95% sure” is merely a feature until validated. State where confidence comes from: a classifier, a verifier, a learned confidence head or a scored judge.
-
-Let $p_i$ predict the probability that decision $i$ satisfies the whole contract, and let $y_i=1$ for actual success. Three useful measures are
-
-$$\operatorname{Brier}=\frac1N\sum_i(p_i-y_i)^2,$$
-
-$$\operatorname{NLL}=-\frac1N\sum_i[y_i\log p_i+(1-y_i)\log(1-p_i)],$$
-
-$$\operatorname{ECE}=\sum_{b}\frac{n_b}{N}\left|\operatorname{acc}_b-\operatorname{conf}_b\right|.$$
-
-Brier measures squared probability error; negative log likelihood (NLL) strongly penalizes confident mistakes. Expected calibration error (ECE) compares mean confidence and success within bins containing $n_b$ cases. ECE depends on bin choices and can hide within-bin or subgroup errors. Brier/NLL are proper probability scoring rules, but their values also reflect discrimination, not calibration alone.
-
-Suppose predictions are `[0.9,0.8,0.6,0.2]` with success labels `[1,0,1,0]`. Brier is $(0.01+0.64+0.16+0.04)/4=0.2125$. The 0.8-confidence failure contributes most. Selecting only confidence at least 0.8 retains two decisions, but one is wrong: coverage is 50% and selective risk is 50%. High confidence is not protection when its meaning is wrong.
-
-```python
-import math
-
-probabilities = [0.9, 0.8, 0.6, 0.2]  # Predicted task-success probabilities.
-labels = [1, 0, 1, 0]
-assert len(probabilities) == len(labels) > 0
-assert all(0 < p < 1 for p in probabilities)  # Keep toy logs finite.
-brier = sum((p - y)**2 for p, y in zip(probabilities, labels)) / len(labels)
-nll = -sum(y * math.log(p) + (1-y) * math.log1p(-p)
-           for p, y in zip(probabilities, labels)) / len(labels)
-
-def selective_metrics(threshold):
-    kept = [y for p, y in zip(probabilities, labels) if p >= threshold]
-    coverage = len(kept) / len(labels)
-    risk = None if not kept else 1 - sum(kept) / len(kept)
-    return coverage, risk  # Empty coverage does not mean demonstrated zero risk.
-
-assert math.isclose(brier, 0.2125)
-assert selective_metrics(0.8) == (0.5, 0.5)
-assert selective_metrics(0.95) == (0.0, None)
-print("Brier:", round(brier, 4), "NLL:", round(nll, 4))
-print("Coverage/risk at 0.8:", selective_metrics(0.8))
-```
-
-Fit a calibration map on held-out calibration data, then measure it on a separate test set. **Temperature scaling** divides logits by a fitted positive temperature before softmax. For a binary correctness logit, this adjusts probability sharpness without reordering examples. **Platt scaling** fits a sigmoid of an affine score; **isotonic regression** fits a nondecreasing map and needs enough data to avoid a noisy staircase. A vocabulary-token temperature is not automatically a task-success calibrator. Revalidate on unfamiliar workflows and shifted conditions. See [Guo et al. on calibration](https://arxiv.org/abs/1706.04599) and [scikit-learn's calibration guide](https://scikit-learn.org/stable/modules/calibration.html).
-
-### Turn calibrated probabilities into an escalation policy
-
-Define coverage as automated decisions divided by all decisions, and selective risk as errors divided by automated decisions. Plot risk versus coverage across thresholds and compare cost, human workload and latency. A candidate that improves automated accuracy by escalating almost everything has changed coverage; compare at matched coverage or under the same constraints.
-
-In a toy model, a correct automated decision costs zero, a wrong one costs $C$, and perfect human review costs $H$. Automate when $(1-p)C\leq H$, or $p\geq1-H/C$. With $H=5,C=100$, the threshold is 0.95. At confidence 0.90, expected automated loss is 10 versus review cost 5; at 0.98 it is 2, so automation is cheaper under these assumptions. If reviewers make mistakes, costs differ by case, or review capacity/latency matters, compare conditional expected losses including those terms. Authorization remains a hard requirement regardless of confidence.
-
-## 13. Use evaluation to choose SFT, preference learning or RL
-
-A training proposal should follow a diagnosed failure. If the agent has never learned a new tool's schema, **supervised fine-tuning (SFT)** on verified demonstrations is a natural baseline. It minimizes negative log likelihood of demonstrated assistant actions,
-
-$$L_{SFT}=-\sum_t m_t\log\pi_\theta(y_t\mid x,y_{<t}),$$
-
-where $m_t$ selects the assistant action tokens being taught. Prompt, external tool observations and padding are context rather than action targets in this convention. Training on expert histories and then operating on the agent's own imperfect histories creates **exposure bias**; evaluate recovery after realistic earlier errors as well as ideal demonstrations.
-
-If the agent can generate a correct tool choice but often favors a wrong one, verified same-task preference pairs can train the relative choice. A good pair differs in the behavior you care about: correct account lookup versus a plausible but wrong account. Do not label two equally valid tools as winner/loser simply because one matches a reference trace. Control irrelevant verbosity/style differences so preference training does not learn the shortcut.
-
-**DPO** trains a reference-adjusted preferred/rejected likelihood gap on pairs. **PPO** learns from sampled outcomes using probability ratios, typically with a value baseline. **GRPO** uses relative feedback among attempts at the same prompt. **RLVR** names reinforcement learning with verifiable rewards, such as correct calculations or validated final states; it is a feedback setting rather than one optimizer. The [RL fundamentals chapter](42_rl_fundamentals.md) derives the losses and gives runnable code. Here the question is which experiment justifies using them.
-
-Compare base, SFT, preference-trained and combined variants on independently held-out task families with matched inference budgets, and report training/data costs separately. Diagnose tool selection, arguments, recovery and final task success. Multiple samples, forced-choice probes and likelihood comparisons can reveal whether a good action is accessible, but each probe changes the conditions. Low pass@k suggests difficulty under the tested sampling/prompt/budget/verifier—not proof of an intrinsic capability limit. High pass@k with low pass@1 suggests an opportunity to improve probability allocation or selection, not a guarantee DPO will solve it.
-
-### Reward is a proxy; check that the intended behavior improves
-
-**Goodhart's law** describes a practical danger: optimizing a proxy can weaken its relationship to the true goal. Rewarding citation count can teach the agent to attach five irrelevant citations. Track reward and independently verified success over checkpoints. If reward rises from 0.6 to 0.9 while held-out success stays at 60%, inspect what changed rather than celebrating the reward curve.
-
-Outcome reward checks final success. Process reward checks verified intermediate properties, which can supply useful credit but may penalize alternative valid plans if too rigid. **Credit assignment** is the problem of identifying which decisions deserve feedback; one final reward does not establish that every earlier action helped. Use stage diagnostics, verified intermediate evidence and controlled replay, with the limitations described above.
-
-A local metric can also improve while the product worsens: tool-name accuracy rises, but the agent overcalls tools, sends wrong arguments or stops reasoning after a misleading result. Test tool-free tasks, workflow interactions and required verification. Redesign reward around verified outcomes and genuine costs, keep independent hidden tests, and enforce critical constraints outside a negotiable score. A more persuasive explanation should not compensate for a wrong state change.
-
-## 14. Connect offline measurements to deployment decisions
-
-An offline gate should specify task success, critical violations, reliability, completion accounting and resource constraints. For the refund agent, success may improve while unauthorized writes increase; those should be separately visible. Report latency percentiles, total token/tool cost and cost per successful task, with the success denominator stated. A cheap agent that abandons hard cases can look efficient per attempt while failing the product goal.
-
-Use staged production observation where authorized, starting with read-only or proposal-only modes when those match the deployment plan. Monitor real task completion, repeat contacts, corrections, escalations and transaction errors. Human takeover can prevent harm while revealing that autonomous success remains low; measure both assisted and autonomous outcomes. Online feedback is also affected by changing users, interfaces and selection, so investigate differences instead of declaring every discrepancy a model problem.
-
-**Toy diagnosis:** B raises mocked refund success but performs worse in production. Trace review finds the benchmark always returned the write result immediately. Production sometimes timed out after commitment, and B repeated the write with a new identity. Add a versioned commit-then-timeout fixture, verify idempotent recovery, and recompare both agents on a fresh test group. This fixes a missing behavior in the evaluation rather than rewarding B for saying “I handled the timeout.”
-
-### A complete claims-review evaluation, with costs attached
-
-Transfer the refund example to a fictional claims-review assistant. It must choose **approve, deny or escalate**, calculate the amount using the applicable policy, cite decisive evidence, and avoid unauthorized actions. Experts define the policy facts and acceptable outcomes; the assistant does not determine its own ground truth. This is a test-world design exercise, not real claim advice.
-
-Build a representative sample using the expected workflow proportions, plus separately reported unfamiliar and stress sets. Include missing evidence, exclusions, policy exceptions, ambiguous cases, tool outages and repeated submissions. A valid escalation can be a correct task outcome. Report autonomous resolution and human-assisted resolution separately so “escalate everything” is visible.
-
-Use deterministic calculation/policy predicates where available, state/trace checks for writes and constraints, a validated semantic judge for explanation/evidence quality, and adjudicated expert review for genuinely ambiguous cases. The evidence path should be clear:
-
-<svg viewBox="0 0 850 155" role="img" aria-label="Frozen case and policy feed an isolated agent run; trusted evidence is graded and compared with experts before a release decision" style="width:100%;max-width:850px;background:#f5f7fa;border-radius:10px" xmlns="http://www.w3.org/2000/svg">
-<defs><marker id="eval-flow-arrow" markerWidth="8" markerHeight="8" refX="7" refY="3" orient="auto"><path d="M0,0 L0,6 L7,3 z" fill="#325e94"/></marker></defs>
-<g fill="#e4eefb" stroke="#325e94"><rect x="12" y="25" width="150" height="75" rx="7"/><rect x="195" y="25" width="160" height="75" rx="7"/><rect x="388" y="25" width="200" height="75" rx="7"/><rect x="621" y="25" width="215" height="75" rx="7"/></g>
-<g fill="#17212f" text-anchor="middle" font-family="sans-serif" font-size="16"><text x="87" y="54">Frozen case</text><text x="87" y="78">+ policy</text><text x="275" y="54">Isolated run</text><text x="275" y="78">+ trusted trace</text><text x="488" y="54">State + evidence</text><text x="488" y="78">checks / expert labels</text><text x="728" y="54">Paired comparison</text><text x="728" y="78">+ release gates</text><text x="425" y="135">Keep grader authority outside the agent's writable state</text></g>
-<g stroke="#325e94" stroke-width="2" fill="none" marker-end="url(#eval-flow-arrow)"><path d="M162 62 H193"/><path d="M355 62 H386"/><path d="M588 62 H619"/></g>
-</svg>
-
-Attach costs to outcomes rather than treating all errors as interchangeable:
-
-$$\mathbb E[L]=\sum_w P(w)\sum_e P(e\mid w)C(w,e).$$
-
-Here $w$ is a workflow, $P(w)$ its deployment frequency, $e$ a mutually exclusive outcome category, and $C(w,e)$ the cost assigned to it. Alternatively sum explicitly additive cost components without double-counting. An oversampled stress set needs deployment weights before estimating population loss.
-
-**Toy comparison on 1,000 representative cases.** Old: 20 false approvals, 40 false denials and 100 escalations. New: 10 false approvals, 50 false denials and 120 escalations. Assume costs of 100, 20 and 5 respectively, all other cases cost zero, and these categories are disjoint. Old total loss is $20(100)+40(20)+100(5)=3300$; new is $10(100)+50(20)+120(5)=2600$. Expected loss falls by 0.7 per case even though false denials rise. That does not automatically authorize release: a false-denial non-regression gate or an affected-group constraint may still block it. Costs, uncertainty and critical constraints must be agreed before selecting the winner.
-
-Compare false-denial, false-approval, escalation and calibration rates across relevant groups and workflows, with denominators and uncertainty. Use matched counterfactuals only when the changed attribute should not affect the decision under the intended policy; preserve legitimate claim factors. A matched test can reveal a specific sensitivity, not prove the absence of unfairness. Different fairness criteria may conflict, so define the decision context rather than promising one metric settles it.
-
-A **Pareto frontier** contains configurations for which no alternative is at least as good on every objective and better on one. A fast cheap model can remain useful on routine workflows while a stronger model handles difficult ones. Routing itself needs evaluation: include routing mistakes, confidence calibration, latency and total cost.
-
-Release through offline gates, **shadow deployment** that records proposed decisions without executing live writes, an appropriately reviewed pilot and limited canary exposure with rollback thresholds. Track delayed outcomes and audited samples, not just positive user feedback. Some labels are selectively observed—for example, evidence about an approved claim may arrive while denied claims receive no follow-up—so naive production accuracy can be biased. Freeze comparison versions, audit changing policy/tool/calibration behavior, and rerun both baseline and candidate when correcting a grader.
-
-## Interview follow-ups, answered
-
-**“Do I need to grade every intermediate step?”** No. Grade required constraints and useful diagnostic checkpoints. Exact step matching overconstrains legitimate solutions. Keep rich traces for debugging while reserving failure labels for contract violations or failed outcomes.
-
-**“Can a final-state check replace trace evaluation?”** It can be a strong outcome check, but may miss temporary privacy exposure, unauthorized reads or writes later reversed. Decide which temporal properties matter and collect trustworthy events that can test them.
-
-**“How do I know the user simulator is good?”** Check whether it follows its assigned facts and authority, clarifies realistically and avoids revealing hidden goals or grading hints. Compare sampled simulated conversations with appropriately reviewed realistic behavior. Evaluate sensitivity to simulator versions; an agreeable simulator can make a weak agent appear capable.
-
-**“What if the result is statistically inconclusive?”** Report the plausible gain/loss range and critical-slice evidence. Gather independent tasks or narrow the supported rollout scope. Failure to show a difference is not proof of equivalence, especially with rare unauthorized actions.
-
-**“What should I explain first in an interview?”** State the job, the trusted outcome evidence and the unacceptable failures. Then explain fixture isolation, scoring, repeated trials and comparison uncertainty. Finish with the release decision the evidence would support. That connects the benchmark's engineering to the behavior users actually receive.
-
-
-**“The bigger model scored worse. Is the benchmark wrong?”** Possibly, but size does not guarantee workflow quality. Control tools, prompt format, context handling and budgets. Inspect actual failures, compare expert outcomes and check judge bias. A specialized smaller model may be better on this task; routing is an empirical option.
-
-**“Accuracy improved significantly. Should we deploy?”** Check effect size, critical slices, expected loss, calibration and resource constraints. Statistical evidence against a zero effect is not evidence that every gate passes or that the improvement matters operationally.
-
-**“Micro or macro average?”** State the units. Pooling all attempts weights tasks with more attempts more heavily; averaging per-task success gives each task equal weight. Averaging workflow rates equally differs again from weighting them by traffic. Show slice rates and choose the aggregate matching the decision.
-
-**“Why did yesterday's replay change when I reused a fixture?”** Check state leakage and reset semantics. In Python, a shallow copy creates a new outer container but shares nested objects; mutating a nested order list can alter the original fixture. A deep copy can help for simple in-memory data, but database state, files, sessions and remote effects need explicit reset/transaction handling. Verify state equality rather than trusting the word reset.
-
-**“How would you deliver the whole evaluation plan in two minutes?”** “I would define valid approve/deny/escalate outcomes and the trusted evidence for them. I would build versioned representative, unfamiliar and stress sets with isolated resets. I would grade objective state and constraints directly, calibrate semantic judges against experts, and repeat stochastic runs. I would use paired comparisons and meaningful margins, inspect error mechanisms with oracle replays, and evaluate confidence, cost and critical slices. Release would require prespecified gates, a side-effect-free shadow run and monitoring tied to actual outcomes.”
-
-## A focused practice pass
-
-For a 60-minute revision, spend 10 minutes defining the refund task and its trusted evidence, 10 minutes diagnosing a failed trajectory with an oracle replacement, 10 minutes on the RAG worked example, 15 minutes on pass@k, paired comparisons and rare failures, and 15 minutes on calibration and the claims-review release decision. Run the four examples in a separate coding pass. If you have more time, change one assumption in each toy example and explain which conclusion changes. Finish by delivering the two-minute interview answer without reading it.
-
-For reinforcement-learning feedback, use [RL fundamentals](42_rl_fundamentals.md). For evaluator replacement, dataset quality and suite debugging, use the [evaluation-role preparation guide](40_eval_role_interviews.md). Return to the [two-week plan](../73_night_before_review/TWO_WEEK_PLAN.md).
+For deeper implementation practice, use [the evaluation-role guide](40_eval_role_interviews.md). Return to the [two-week plan](../73_night_before_review/TWO_WEEK_PLAN.md).
