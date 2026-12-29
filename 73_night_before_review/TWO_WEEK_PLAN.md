@@ -177,7 +177,7 @@ What does grouped-query attention trade away, and what does it buy?
 
 **Workbook.** [Tokenization and positional embeddings](../77_two_week_workbook/06_tokenization_positional.md) and [LLM training and alignment](../77_two_week_workbook/07_llm_training.md) — the equations, the code to type from memory, and the questions with a spoken answer for each. Work the page before you open anything else.
 
-**Interview practice.** Use [RL for LLMs: questions and follow-ups](../77_two_week_workbook/42_rl_fundamentals.md). Each question has a short answer, one example and answered follow-ups. Start with rollouts and math/coding rewards, then explain returns, advantages, PPO/GAE, GRPO and DPO. Finish with the two-minute spoken answer; use longer references when you need implementation depth.
+**Interview practice.** Use [RL for LLMs: questions and follow-ups](../77_two_week_workbook/42_rl_fundamentals.md). Each question has a short answer, one example and answered follow-ups. Start with rollouts and math/coding rewards, then explain returns, advantages, PPO/GAE, GRPO and DPO. Questions 21–28 add reward design for non-verifiable tasks: rubrics, human/AI preferences, reward models, disagreement and overoptimization. Finish with the two-minute spoken answer; use longer references when you need implementation depth.
 
 Weekend. This is a long day, so plan three blocks with breaks.
 

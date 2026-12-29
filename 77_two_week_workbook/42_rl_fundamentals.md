@@ -2,7 +2,7 @@
 
 Each question has an answer you can say aloud, one concrete example, and an answered follow-up. Start with the answer, then use the example when the interviewer asks how it works. All numbers are toy examples.
 
-For a first pass, read questions **1–4, 7–12 and 16–20**. Our running task is an assistant answering arithmetic questions, sometimes using a calculator. The same learning principles extend to coding and tool-using agents.
+For a first pass, read questions **1–4, 7–12 and 16–20**. Our running task is an assistant answering arithmetic questions, sometimes using a calculator. The same learning principles extend to coding and tool-using agents. Questions [21–28](#non-verifiable-reward-design) cover rewards for writing and other tasks without an exact checker.
 
 ## 1. What does reinforcement learning change in an LLM?
 
@@ -194,11 +194,97 @@ For a first pass, read questions **1–4, 7–12 and 16–20**. Our running task
 
 **Follow-up: What does pass@k tell you?** Whether at least one of k sampled attempts succeeds under the protocol. It does not show that a deployed selector can identify it, or that repeated actions are safe.
 
+<a id="non-verifiable-reward-design"></a>
+
+## 21. How would you design a reward when there is no exact correct answer?
+
+**Answer.** I would define what a good response does for the intended user, turn that into a small rubric, and collect human or validated model judgments. I would keep any objective checks, such as following a required format, separate from subjective quality. The reward is an estimate of the desired behavior, not a proof of correctness.
+
+**Example.** For a polite meeting-decline email, I score whether it clearly declines, uses an appropriate tone and avoids inventing an excuse. Several different emails can be equally good. Rewarding an exact reference sentence would reject valid alternatives.
+
+**Follow-up: Does non-verifiable mean anything goes?** No. Some properties remain checkable, while others require judgment. A word limit can be checked directly; whether the tone suits the recipient needs a defined audience and rubric.
+
+**Follow-up: Where does the learning signal come from?** Human ratings or comparisons, a learned reward model, an LLM judge, or carefully interpreted outcome feedback. Each source introduces its own errors and incentives.
+
+## 22. How would you collect useful human preferences?
+
+**Answer.** Show reviewers alternatives for the same task and ask which better satisfies the stated rubric. Allow ties, equally bad answers and insufficient evidence. Include realistic difficult comparisons, randomize answer order, and record the task context and reviewer instructions. Agreement is useful, but popularity alone does not establish truth.
+
+**Example.** Two replies decline the same invitation. One is warm but falsely claims a family emergency; the other politely declines without an invented excuse. Reviewers prefer the second under an honesty-and-tone rubric, even if the first sounds more persuasive.
+
+**Follow-up: Why use pairs instead of only scores out of ten?** Reviewers may use numerical scales differently. Comparing the same two answers can be easier, although comparisons can still be noisy, inconsistent or affected by order.
+
+**Follow-up: What makes a bad preference pair?** Different underlying requests, a mistaken winner, or an irrelevant style difference that dominates the label. Do not force a loser when both responses are valid. Human preference learning is a central part of [InstructGPT](https://arxiv.org/abs/2203.02155).
+
+## 23. How does a reward model learn from preference pairs?
+
+**Answer.** It assigns a score to each prompt/response pair and learns to score preferred responses higher. A common Bradley–Terry model converts the score difference into a preference probability:
+
+$$P(A\text{ preferred to }B\mid x)=\sigma(r(x,A)-r(x,B)).$$
+
+Here $x$ is the prompt, $r$ is the learned score, and $\sigma(z)=1/(1+e^{-z})$. Training minimizes negative log probability of the observed preferences.
+
+**Example.** If A scores 3 and B scores 1, the modeled preference probability is $\sigma(2)\approx0.88$. That means the model predicts A will be preferred to B under its learned comparison model—not that A has an 88% chance of being objectively correct.
+
+**Follow-up: Is a score of 3 universally good?** No. Pairwise training constrains score differences, not a universal quality scale. Adding the same constant to both scores leaves their predicted preference unchanged.
+
+**Follow-up: Do we always need an explicit reward model?** No. DPO can train directly from preference pairs. An explicit reward model is useful when a training or search process needs to score newly sampled responses, but must itself be validated.
+
+## 24. Can an LLM judge provide rewards instead of humans?
+
+**Answer.** Yes, if it is validated for the intended criteria and task distribution. I would give it a concrete rubric, test agreement with independent expert judgments, and probe style, position and prompt-injection failures. AI feedback can reduce labeling cost, but the policy can learn the judge's preferences and blind spots.
+
+**Example.** A judge prefers a long, flattering email over a concise one that better meets the user's request. I test concise and verbose variants with the same substance, revise the rubric, and check performance on fresh expert-reviewed comparisons before using its rewards.
+
+**Follow-up: Is this RLAIF?** Reinforcement learning from AI feedback uses AI-generated feedback in the learning pipeline. It can train a preference/reward model or supply judgments in another validated setup. [Constitutional AI](https://arxiv.org/abs/2212.08073) is an example using explicit principles and AI preferences.
+
+**Follow-up: Can the actor judge itself?** It can generate critiques, but that is not independent verification. Separate models can also share errors; reserve independently reviewed cases and audit confident agreements.
+
+## 25. How would you combine several subjective reward criteria?
+
+**Answer.** I would define a few criteria with examples of low and high quality, put their scores on comparable scales, and choose weights that reflect the intended tradeoff. I would inspect each component as well as the combined reward. Mandatory constraints should be enforced or gated, not traded away for style points.
+
+**Example.** Let $R=0.5I+0.3G+0.2C$, with intent satisfaction, grounding and clarity each scored from 0 to 1. A summary scoring $(0.9,0.8,0.7)$ earns 0.83. A fluent alternative scoring $(1,0.2,1)$ earns 0.76: its weak grounding lowers its score despite high clarity.
+
+**Follow-up: How do you choose the weights?** Start from product requirements and expert comparisons, then test whether rankings match intended preferences on held-out cases. Weights are a design decision, not objective facts discovered by the formula.
+
+**Follow-up: What if one criterion is much noisier?** Validate or revise that measurement before letting it dominate the objective. Changing weights can hide a broken grader without fixing it.
+
+## 26. What if people disagree, or the reward is uncertain?
+
+**Answer.** First distinguish ambiguous instructions, missing evidence and genuine preference differences. Clarify the first two; represent the third through the user's stated preferences or an explicit target audience. I would send informative disputed cases for review rather than pretending every uncertain response deserves a low reward.
+
+**Example.** Editors disagree about a detailed explanation versus a brief answer. The user asked for two sentences, so brevity is part of the task. Without that requirement, different audiences may reasonably prefer different responses; forcing one universal winner teaches the wrong objective.
+
+**Follow-up: How would you spend a limited labeling budget?** Active learning selects useful new comparisons, such as disputed or unfamiliar cases, for annotation. Keep a random audit sample too, so selection does not hide confident systematic errors.
+
+**Follow-up: Does an ensemble solve uncertainty?** Disagreement among reward models can flag uncertainty, but agreement is not proof of correctness. Shared data and biases can make every member confidently wrong.
+
+## 27. Can GRPO work with subjective or continuous rewards?
+
+**Answer.** Yes. Group-relative advantages need comparable scores among attempts at the same prompt; they do not require binary verified rewards. A validated preference scorer or rubric judge can supply continuous scores. GRPO then optimizes that proxy, so it inherits the proxy's errors rather than turning judgment into verification.
+
+**Example.** Four responses receive scores `[2, 4, 4, 2]`. Their mean is 3 and population standard deviation is 1, giving advantages `[-1, 1, 1, -1]`. If the judge rewards flattery, GRPO will favor the flattering responses even when users are not helped.
+
+**Follow-up: Can I compare scores across unrelated prompts?** Do not assume they share a calibrated scale. Same-prompt grouping reduces some prompt-level scale differences, but does not fix inconsistent rankings, grader noise or disagreements about the goal.
+
+**Follow-up: What if all scores tie?** There is no relative task signal. Check whether the responses truly tie or the rubric is too coarse; do not add arbitrary score noise merely to force a gradient.
+
+## 28. How do you prevent overoptimizing an imperfect subjective reward?
+
+**Answer.** Keep evaluation independent of the reward used for training. Compare checkpoints using blinded human preferences, criterion-level audits, objective checks where available, and representative user outcomes. Limit optimization when reward increases stop translating into better independently judged behavior; KL regularization can help control movement but cannot repair the objective.
+
+**Example.** The reward model's average score rises from 6 to 8, but fresh reviewers prefer the earlier checkpoint on 63 of 100 matched prompts. I inspect what the new policy learned and the uncertainty in that comparison before continuing. A higher training score is not enough to select the checkpoint.
+
+**Follow-up: Can clicks or engagement be the reward?** They are possible signals, not direct measures of usefulness. They can favor sensational, flattering or unnecessarily long responses and are affected by what users were shown. Validate the relationship to the actual goal and track guardrails.
+
+**Follow-up: When would you refresh the reward model?** When audited new policy outputs reveal missed failures or shifted preferences. Collect fresh labels, version the scorer and re-evaluate checkpoints on a separate test set. [Reward-model overoptimization research](https://proceedings.mlr.press/v202/gao23h.html) studies why optimizing a proxy harder can reduce performance under an independent reward measure.
+
 <a id="a-focused-practice-pass"></a>
 
 ## A two-minute answer to practice
 
-“Reinforcement learning starts with the model's own attempts. I would define the environment, allowed actions, resource budget and trusted reward before choosing an optimizer. For math that might be a canonical final-answer check; for code it means isolated execution with reliable tests. A grader outage stays separate from a wrong answer.
+“Reinforcement learning starts with the model's own attempts. I would define the environment, allowed actions, resource budget and trusted reward before choosing an optimizer. For math that might be a canonical final-answer check; for code it means isolated execution with reliable tests. For open-ended tasks, I would define a rubric, validate preference-based rewards and use independent human evaluation to check whether optimization really helps. A grader outage stays separate from a wrong answer.
 
 “The update reinforces sampled actions that perform better than a baseline. Return includes future feedback; advantage compares it with expected return. PPO controls incentives relative to the behavior policy, but clipping is not a hard probability bound. GRPO uses same-prompt comparisons instead of a learned critic and needs informative reward differences. The fixed reference used for KL is distinct from the policy that collected the latest batch.
 
