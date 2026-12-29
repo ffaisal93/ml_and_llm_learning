@@ -10,6 +10,14 @@ This is the practice material. The schedule that routes you through it is
 [the two-week plan](../73_night_before_review/TWO_WEEK_PLAN.md), and the compression pass for the last
 evening is the rest of [topic 73](../73_night_before_review/README.md).
 
+## Fundamentals for interviews with deep follow-up questions
+
+These three single-page chapters build each topic from a concrete example instead of assuming you already know the mechanism. Each includes worked calculations, runnable code, failure analysis, answered follow-ups and a focused practice pass.
+
+- [LLM systems fundamentals: from token math to serving](41_llm_systems_fundamentals.md): transformer matrix operations, why KV is cached, prefill/decode FLOPs, cache sizing, roofline reasoning, vLLM, paging, batching and quantization. Use on Days 5 and 7.
+- [Reinforcement learning for LLMs](42_rl_fundamentals.md): rollouts, math/coding rewards, returns and advantages, PPO/GAE, GRPO, DPO, tool-action masks and training failures. Use on Day 6.
+- [Agentic evaluation fundamentals](43_agentic_eval_fundamentals.md): task contracts, trusted grading, state and trace checks, repeated-trial reliability, comparison uncertainty, sandbox recovery and release decisions. Use on Day 10.
+
 ## Evaluation-role interview practice
 
 [Evaluation-role interviews: one-page preparation guide](40_eval_role_interviews.md).

@@ -149,6 +149,8 @@ Pick one scenario problem you failed and explain the trap in it aloud.
 
 **Workbook.** [Transformers and attention](../77_two_week_workbook/05_transformers.md) — the equations, the code to type from memory, and the questions with a spoken answer for each. Work the page before you open anything else.
 
+**Fundamentals route.** Read sections 1–5 of [LLM systems fundamentals](../77_two_week_workbook/41_llm_systems_fundamentals.md): follow a token through the layer, reconstruct attention shapes, explain why only KV is cached, and run the full-versus-cached example. Continue the cost and serving sections on Day 7.
+
 This is the highest-value day of the fortnight for an LLM role.
 Give it your best hours.
 
@@ -174,6 +176,8 @@ What does grouped-query attention trade away, and what does it buy?
 ### Day 6 — Tokenization, positions and training techniques
 
 **Workbook.** [Tokenization and positional embeddings](../77_two_week_workbook/06_tokenization_positional.md) and [LLM training and alignment](../77_two_week_workbook/07_llm_training.md) — the equations, the code to type from memory, and the questions with a spoken answer for each. Work the page before you open anything else.
+
+**Fundamentals route.** Use [RL for LLMs: rollouts, rewards and policy updates](../77_two_week_workbook/42_rl_fundamentals.md) for one coherent preparation pass. Work the calculator reward example, compute returns and advantages, then run the GAE and clipped-policy-loss examples. Explain the PPO/GRPO/DPO tradeoffs before opening longer references.
 
 Weekend. This is a long day, so plan three blocks with breaks.
 
@@ -201,6 +205,8 @@ How many parameters does LoRA train at rank eight on a 4096-wide layer, and why 
 
 **Workbook.** [LLM inference and serving](../77_two_week_workbook/08_inference_serving.md) — the equations, the code to type from memory, and the questions with a spoken answer for each. Work the page before you open anything else.
 
+**Fundamentals route.** Continue sections 6–15 of [LLM systems fundamentals](../77_two_week_workbook/41_llm_systems_fundamentals.md). Derive FLOPs from matrix shapes, size KV, explain the roofline example, then work through paging, batching and quantization. Its focused practice pass is the core exercise; use the references below for extra depth.
+
 Weekend. Long day again. This day brings in the serving book.
 
 **Read.** Start with the [LLM inference deep dive](../06_llm_inference/LLM_INFERENCE_DEEP_DIVE.md) for prefill, decode and the KV cache.
@@ -214,7 +220,7 @@ Then write temperature, top-k and nucleus sampling as three small functions, and
 Then compute KV cache size by hand for a 7B model at 8k context, batch 32, and write the formula as a Python function.
 
 **Say it out loud.**
-Why is prefill compute-bound and decode memory-bound?
+Why is prefill often more compute-intensive and small-batch decode often bandwidth-bound? When does that change?
 What does continuous batching change about throughput and about tail latency?
 What problem does paged attention solve, and what is the analogy to virtual memory?
 Give the KV cache size formula and its terms.
@@ -275,6 +281,9 @@ When does a multi-agent design pay for its coordination cost?
 ### Day 10 — Agent and LLM evaluation
 
 **Workbook.** [Evaluating LLM and agent systems](../77_two_week_workbook/11_agent_evaluation.md) — the equations, the code to type from memory, and the questions with a spoken answer for each. Work the page before you open anything else.
+
+**Fundamentals route.** Read [Agentic evaluation: measure whether the right job was completed](../77_two_week_workbook/43_agentic_eval_fundamentals.md). Follow the refund-agent fixture from task contract through trusted grading, reliability and paired comparison. Run the grader and bootstrap, then explain sandbox resets and commit-then-timeout recovery. Use [RL fundamentals](../77_two_week_workbook/42_rl_fundamentals.md) to connect evaluation outcomes back to training rewards.
+
 
 **Read.** Start with the [Evaluation frameworks deep dive](https://fahimfaisal.info/agentic-ai-evaluation-guide/02_evaluation_frameworks/EVALUATION_FRAMEWORKS_DEEP_DIVE.html) for how to structure an eval at all.
 Then read the [Metrics and benchmarks deep dive](https://fahimfaisal.info/agentic-ai-evaluation-guide/03_metrics_and_benchmarks/METRICS_AND_BENCHMARKS_DEEP_DIVE.html) and the [Tool use evaluation deep dive](https://fahimfaisal.info/agentic-ai-evaluation-guide/04_tool_use_evaluation/TOOL_USE_EVALUATION_DEEP_DIVE.html), because tool-use correctness is what separates agent evals from model evals.
